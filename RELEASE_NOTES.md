@@ -6,6 +6,95 @@ changes** summary (what also appears in the GitHub Release body) and a
 added at the top. `scripts/extract-release-notes.sh` prints just one release's
 section for the GitHub Release body.
 
+## v0.9.0 — Safer links, visible hidden characters, no stalls on slow files
+
+### User-facing changes
+
+- `mailto:` links that ask the mail client to attach a file (`attach=`,
+  `attachment=`, however they are spelled) or pass anything else than the
+  recipients, subject and body now ask before opening, like dangerous local
+  files: such a link could make the mail client attach a private file (an
+  SSH key, say) to an email.
+- Web links whose address hides the real site behind a user name
+  (`https://bank.example%2F@evil.example/`), and links to your own computer
+  or local network (`localhost`, `192.168.x.x`, `10.x.x.x`, `.local` names,
+  printers and routers by name, IPv6 local addresses) ask before opening:
+  a document could otherwise make your browser send requests to services
+  its author cannot reach. The tooltip of every web link now names the site
+  it opens.
+- Local files open without asking only for common, plain formats (PNG,
+  JPEG, GIF, WebP, AVIF, BMP, PDF, plain text, and common audio and video
+  formats). Other image, audio and video types - PostScript (opened by
+  Ghostscript), editor formats such as XCF or PSD, playlists (which make the
+  player fetch URLs) - ask first.
+- Code shows characters that are invisible or that reorder the text
+  (bidirectional controls such as U+202E, zero-width characters, escape and
+  other control characters) written out as `<U+202E>`, so code can no longer
+  look different from what it is ("Trojan Source"). A code block containing
+  any of them shows "⚠ hidden characters" in its header, whose tooltip
+  lists them; the copy button still copies the code exactly as written.
+- File names and link destinations in tooltips, the confirmation dialog,
+  error messages and the window title show such characters written out as
+  well, so a crafted file name cannot disguise itself (a right-to-left
+  override can make `invoice.exe` read as `invoice.pdf`).
+- A graphic that takes more than a second (an image on a stalled network
+  mount, a very slow diagram) no longer holds back the rest of the
+  document: its part of the page appears with a spinner in its place, the
+  rest keeps loading, and the picture appears when it is ready (the page
+  below it may then move). Slow files no longer stop other graphics from
+  rendering, and hovering or clicking a link to a file on a slow disk no
+  longer freezes the window.
+
+### Details
+
+- Version 0.8.1 → 0.9.0 (new behaviour: confirmation for web and mail
+  links, the explicit list of safe file types, written-out hidden
+  characters, forced blocks).
+- New module `md_viewer::hidden`: `hidden_kind`, `display_safe` (every
+  hidden character as `<U+XXXX>`), `code_display` (the same, keeping tabs,
+  newlines and CRLF), `hidden_in_code`, `hidden_summary`, `hidden_warning`.
+  The renderer writes out hidden characters in inline code; code cards show
+  `code_display` (and search it) while `clipboard_text` stays exact.
+  `window_title` and `error_message` use `display_safe`.
+- Links: `mail_risk` (only `to`, `cc`, `bcc`, `subject`, `body`, keys
+  percent-decoded and case-folded, no `?` hidden in the address) and
+  `web_risk` (userinfo; loopback, private, link-local, CGNAT, unique-local
+  and IPv4-mapped addresses; `localhost`, single-label, `.local`, `.lan`,
+  `.internal`, `.home.arpa` names) give `LinkAction::AskUri`, confirmed by
+  the same dialog as `AskFile`. `SAFE_TYPES` is an explicit list; the
+  `image/`, `audio/`, `video/` prefixes are gone. Tooltips use `shown_path`
+  and `shown_uri`; `checking_tooltip` is shown while a file is looked at.
+- The GUI looks at a linked local file (`file_facts`) on a thread of its
+  own (`file_facts_in_background`, results handed back with
+  `MainContext::invoke` and a `ThreadGuard`), caches it per path for
+  tooltips (`Session::file_checks`) and checks again on every click before
+  acting. Linked pictures compute their tooltip on hover (`query-tooltip`)
+  instead of once when built.
+- Slow graphics: `progressive::STALL_MS` (1 s). `Session::force_stalled`
+  puts the next block on the page with `Progress::force_next` once it has
+  waited that long with all of its graphics submitted; missing graphics are
+  `ScaledTexture::pending` spinners (`layout::pending_size`, one line for
+  inline graphics, two for display math, diagrams and standalone images),
+  `Held::Pending` until their result arrives (`Held::Failed` with the reason,
+  `ScaledTexture::show_failure`, if it fails). A zoom renders pending
+  graphics again. `Pool::rescue` starts a worker in place of each one busy
+  with one job for `STALL_MS` while jobs wait (at most
+  `MAX_EXTRA_WORKERS`, 16, beyond the pool's own); an extra worker stops
+  once it is no longer needed. A cancelled pool drops its `deliver`
+  callback.
+- Release pipeline: a new `test` step runs `cargo fmt --check`,
+  `cargo deny check` (new `deny.toml`: advisories, licences, sources and the
+  same banned networking crates as `tests/no_network.rs`, which now checks
+  the two lists agree) and `cargo test --locked` under `xvfb-run` before any
+  package is built; all builds use `--locked`.
+- Dependencies: `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592, a stack overflow in
+  `Url::origin()`, which the viewer does not call) and `pulldown-cmark`
+  0.13.5 → 0.13.6 (RUSTSEC-2026-0433, quadratic parsing with wikilinks,
+  which the viewer does not enable), found by the new `cargo deny` check.
+- SIGINT/SIGTERM close the windows before quitting, so they disappear even
+  when a thread stuck on a FUSE mount that never answers keeps the process
+  alive.
+
 ## v0.8.1 — Heading links and a size limit for graphics
 
 ### User-facing changes

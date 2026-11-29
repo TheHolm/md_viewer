@@ -20,9 +20,53 @@ Background on the rendering crates is in `NOTES.md`.
   the old colour.
 - Table cells containing math or images do not wrap (they are a row of labels
   and pictures, not one wrapping label).
-- A slow graphic holds back everything after it while a document loads
-  (blocks are appended strictly in order, so nothing on the page moves);
-  scrolling to the end of a loading document stops at what is there so far.
+- A graphic still missing after one second (`progressive::STALL_MS`) goes
+  on the page as a spinner of a guessed size (one or two text lines
+  square), so the page below it moves when the graphic arrives; until then
+  a block waits up to a second for its graphics, holding back the blocks
+  after it. Scrolling to the end of a loading document stops at what is
+  there so far.
+- A read that never returns (a file on a stalled mount) keeps its worker
+  thread, or the thread checking a linked file, for as long as it hangs:
+  it cannot be interrupted. Each rendering run starts at most
+  `MAX_EXTRA_WORKERS` (16) workers in place of stuck ones, but every zoom
+  or rescale starts a new run, and a stuck graphic's spinner stays until the
+  read returns or the window closes. On Linux, a thread waiting for a FUSE
+  file system keeps the process alive after its windows close (it shows
+  as a zombie) until the file system answers or is unmounted: the kernel
+  waits for the file system's answer to a request it has already sent.
+
+### Found by the 0.9.0 security review, not fixed yet
+
+- A crafted SVG image nesting `data:` SVG images inside each other many
+  levels deep could overflow a render worker's stack (2 MiB, the default),
+  which aborts the whole viewer (a stack overflow is not a panic, so it is
+  not caught). Not reproduced; usvg limits each tree to 1024 levels but not
+  the nesting of images.
+- Registering heading anchors takes time quadratic in the number of
+  identical headings (`Anchors::register_unique` tries `-1`, `-2`, ... one
+  by one), partly on the GUI thread: about 100,000 copies of `# a` freeze
+  the window for minutes.
+- Tables, code blocks and text have no size limits of their own: every
+  table cell is a `GtkLabel` and a code block is one label, built on the GUI
+  thread, so a document with a million cells or a code block of several
+  megabytes freezes the window (documents may be up to 512 MiB).
+- Graphics rendered for a block not on the page yet are not counted against
+  the document's memory budget, only those on the page; many large images
+  in one paragraph can together need far more than the budget.
+- Raster images embedded in an SVG are limited per side (the size limit),
+  not by area, so each can still decode to over a gigabyte.
+- Rendering has no time limit: a cancelled job keeps running until it
+  finishes, so zooming repeatedly over a slow diagram piles up worker
+  threads (merman's own work budget bounds each diagram).
+- A file under `/proc` reports size 0 but can read without end
+  (`/proc/self/pagemap`): an image or SVG reference to one is read up to
+  `MAX_FILE_BYTES` (512 MiB) before it is refused.
+- System fonts are memory-mapped (`resvg`'s `memmap-fonts`): a font file
+  truncated while the viewer runs crashes it (SIGBUS).
+- Hidden characters are only written out in code, names and destinations:
+  a bidirectional control in ordinary text (a paragraph, a link's text, a
+  table cell) still reorders what is shown.
 - After a zoom, re-rendered pictures can differ from the stretched ones by
   a pixel or so (rounding), so the page may shift very slightly while the
   sharp pictures arrive; the line at the top of the window is held in
@@ -90,10 +134,21 @@ Background on the rendering crates is in `NOTES.md`.
 
 ## Testing gaps
 
-- The link confirmation dialog's "Open Anyway" (which hands the file to
-  its default application) is not exercised by the tests, to launch
-  nothing; the tests check that a dangerous file shows the dialog with
-  Cancel as the default, and that nothing else is launched.
+- Tooltips computed on hover (`query-tooltip` on the text view, table-cell
+  labels and linked pictures) cannot be triggered by the tests (a
+  `GtkTooltip` cannot be created outside GTK's own tooltip handling); the
+  tests call `Session::link_tooltip` directly, including the background
+  file check and its result, and the hover is checked by hand.
+- A real stalled mount (a FUSE file whose read hangs) is only tested by
+  hand; the GUI unit tests drive a stalled block by hand (forcing it,
+  delivering a late result and a late failure) and `Pool::rescue` is
+  unit-tested with a job that blocks.
+
+- The link confirmation dialog's "Open Anyway" (which hands the file or
+  URL to its default application) is not exercised by the tests, to launch
+  nothing; the tests check that a dangerous file, web link or mail link
+  shows the dialog with Cancel as the default, and that nothing else is
+  launched.
 - Moving a window to another monitor (the surface's `notify::scale` and
   `enter-monitor` signals) is not tested: headless X has one monitor and
   one scale. The GUI unit tests call `Session::rescale` directly (whole and

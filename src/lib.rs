@@ -8,6 +8,7 @@
 
 mod casefold;
 pub mod graphics;
+pub mod hidden;
 pub mod layout;
 pub mod links;
 pub mod progressive;
@@ -831,16 +832,28 @@ fn resolve_images_in(inlines: &mut [Inline], document: &Path) {
 }
 
 /// Builds the user-facing message for a document that could not be opened.
+/// The path is shown with its hidden characters written out
+/// ([`hidden::display_safe`]).
 pub fn error_message(path: &Path, error: &io::Error) -> String {
-    format!("Cannot open {}: {}", path.display(), error)
+    format!(
+        "Cannot open {}: {}",
+        hidden::display_safe(&path.display().to_string()),
+        error
+    )
 }
 
 /// Returns the window title for a document at `path`: the file name followed
 /// by the application name, or just the application name if the path has no
-/// file name component.
+/// file name component. Hidden characters in the name (bidirectional
+/// controls, newlines, ...) are written out ([`hidden::display_safe`]), so a
+/// crafted name cannot disguise itself in the title.
 pub fn window_title(path: &Path) -> String {
     match path.file_name() {
-        Some(name) => format!("{} — {}", name.to_string_lossy(), APP_NAME),
+        Some(name) => format!(
+            "{} — {}",
+            hidden::display_safe(&name.to_string_lossy()),
+            APP_NAME
+        ),
         None => APP_NAME.to_string(),
     }
 }
@@ -967,9 +980,11 @@ impl Renderer {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
             Event::Text(text) => self.text(&text),
+            // Inline code shows its hidden characters written out, so a
+            // bidirectional control in it cannot reorder the line.
             Event::Code(text) => {
                 self.style_stack.push(Style::Code);
-                self.text(&text);
+                self.text(&hidden::code_display(&text));
                 self.style_stack.pop();
             }
             Event::Html(text) | Event::InlineHtml(text) => self.text(&text),

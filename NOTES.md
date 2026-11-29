@@ -87,7 +87,10 @@ run there; runtime verification on a real FreeBSD system is a manual step.
     `glib::timeout_add_local` that stops when idle), stores them with their
     blocks and appends each block once it and every block before it are
     complete (`progressive::Progress`). Content is only ever appended, so
-    nothing on the page moves. The frontier advances as the user scrolls
+    nothing on the page moves - except after a block waited more than
+    `progressive::STALL_MS` for a graphic and went on the page with a
+    spinner in its place (see "Slow graphics" under "Gotchas and
+    techniques"). The frontier advances as the user scrolls
     near the end of what is rendered (`Session::advance_frontier`), so a very
     large document only renders the graphics near the view; the workers wait
     on a condition variable for more jobs (`Pool::submit`) instead of
@@ -295,6 +298,16 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   zero-width regex matches are skipped), `char_ranges` (byte to
   character-offset ranges for the text buffer) and the match navigation
   helpers (`next_index`, `first_at_or_after`).
+- `src/hidden.rs` (`md_viewer::hidden`) - characters that are invisible or
+  reorder text (C0/C1 controls and DEL, bidirectional controls, zero-width
+  and other invisible characters, `hidden_kind`), pure and tested:
+  `display_safe` writes every one as `<U+XXXX>` (for file names, paths and
+  destinations in tooltips, dialogs, error messages and the window title),
+  `code_display` does the same for code but keeps tabs, newlines and CRLF
+  (inline code is written out by the renderer; code cards show and search
+  `code_display` while the copy button copies `clipboard_text` exactly),
+  and `hidden_in_code`/`hidden_summary`/`hidden_warning` list them for a
+  code card's "⚠ hidden characters" badge.
 - `src/links.rs` (`md_viewer::links`) - clickable links and image
   destinations, pure and tested:
   `resolve_link` (a destination resolved against the document into a web,
@@ -362,6 +375,8 @@ run there; runtime verification on a real FreeBSD system is a manual step.
     so the image path (resolve, decode, render) is exercised end to end
   - `fixtures/fallbacks.md` - formulas and diagrams that fail to render and
     math in aligned table cells, for the GUI's fallback paths
+  - `hidden.rs` - the `md_viewer::hidden` helpers and that code and inline
+    code keep (copy) or write out (display) their hidden characters
   - `document_io.rs` - reading a document from disk, including failure paths,
     the window title, and the opening decisions (`Origin`, `open_target`,
     `chooser_folder`)
@@ -389,8 +404,14 @@ run there; runtime verification on a real FreeBSD system is a manual step.
 - `Cargo.toml` - package metadata (its `version` is a copy of `VERSION`),
   dependencies, the `tempfile` dev-dependency and the `cargo-deb` metadata
   (including `assets`: the binary, docs and every file in `data/`)
+- `deny.toml` - the `cargo deny` configuration the release pipeline checks:
+  security advisories and yanked crates, allowed licences (AGPL-compatible),
+  crates.io only, and the networking crates of `tests/no_network.rs` banned
+  (that test checks the two lists agree)
 - `.woodpecker/release.yaml` - the Woodpecker CI workflow: on `v*` tags it
-  first checks the tag and `Cargo.toml` against `VERSION`, then builds a Debian trixie `.deb`, an Ubuntu 26.04 `.deb` and a FreeBSD `.pkg`,
+  first checks the tag and `Cargo.toml` against `VERSION`, then (step
+  `test`) runs `cargo fmt --check`, `cargo deny check` and `cargo test
+  --locked` under `xvfb-run`, then builds (all with `--locked`) a Debian trixie `.deb`, an Ubuntu 26.04 `.deb` and a FreeBSD `.pkg`,
   then publishes them to the GitHub mirror's Releases (needs a
   `github_token` secret in Woodpecker). Every package step is required and
   checks that its package contains the binary, the `.desktop` file and the
@@ -435,8 +456,11 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   line after the marker) and is indented `CODE_INDENT` px per enclosing list
   or quote. A text selection cannot run from the surrounding text into a
   card (it is a separate widget).
-- Loading is progressive: text is never shown before the graphics in it,
-  but blocks appear in document order as soon as they are complete; the
+- Loading is progressive: text is not shown before the graphics in it,
+  but blocks appear in document order as soon as they are complete (a block
+  still waiting after a second goes on the page with spinners for its
+  missing graphics, which appear when ready and may move the page below
+  them); the
   page is revealed (behind a spinner until then) once the first screen is
   full, and a header bar spinner shows until everything is on the page and
   while a zoom re-renders.
@@ -532,7 +556,7 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   covered too; headless, e.g. `Xvfb :77 & DISPLAY=:77 GDK_BACKEND=x11
   GSK_RENDERER=cairo cargo llvm-cov --tests`. With a display line coverage
   is about 94%: the library (`lib.rs`, `graphics.rs`, `links.rs`,
-  `progressive.rs`, `search.rs`, `zoom.rs`, `layout.rs`) is about 98-100%,
+  `progressive.rs`, `search.rs`, `zoom.rs`, `layout.rs`, `hidden.rs`) is about 98-100%,
   and `main.rs` is about 90%. The library's few uncovered lines are
   defensive branches that cannot be reached (no fonts installed, a `file:`
   URL with a host, parser events for extensions that are not enabled, a
@@ -640,18 +664,28 @@ Things learned the hard way; add to this list when you learn another.
   `keydown ctrl click 4 keyup ctrl` zooms in, `key ctrl+0`); combine with
   `import` screenshots. The automated tests cannot press keys, so zoom and
   the copy button are checked this way.
-- Link safety (`links::link_action`, `local_file_risk`, `link_tooltip`):
-  `http`/`https` go to the browser (a remote `.md` too: the viewer never
-  fetches), `mailto:` to the mail client, local Markdown opens in the
-  viewer, other schemes and `file://host/...` are refused with the reason
-  in the tooltip. A local non-Markdown file opens directly only if it is a
-  regular, non-executable file whose type by name and by content (GIO's
-  `content_type_guess`, the first 4 KiB read through `read_head`, which
-  does not block on a FIFO) is an image (not SVG), PDF, plain text, audio
-  or video, and GIO does not call it executable (`text/plain` itself is
-  exempt: GIO counts every text type as a possible script); otherwise
-  `DocWindow::confirm_open` shows an `adw::AlertDialog` with the reason,
-  Cancel as the default and "Open Anyway" as destructive. Every link's
+- Link safety (`links::link_action`, `local_file_risk`, `mail_risk`,
+  `web_risk`, `link_tooltip`): `http`/`https` go to the browser (a remote
+  `.md` too: the viewer never fetches), `mailto:` to the mail client, local
+  Markdown opens in the viewer, other schemes and `file://host/...` are
+  refused with the reason in the tooltip. A web link with a user name
+  before the host, or to `localhost`, a single-label name, a `.local`/
+  `.lan`/`.internal`/`.home.arpa` name or a loopback, private, link-local,
+  CGNAT (`100.64/10`), unique-local or IPv4-mapped address, and a `mailto:`
+  link with any parameter other than `to`, `cc`, `bcc`, `subject` and
+  `body` (keys percent-decoded and case-folded, so `%61ttach` is caught) or
+  a `?` hidden in its address, are `LinkAction::AskUri`. A local
+  non-Markdown file opens directly only if it is a regular, non-executable
+  file whose type by name and by content (GIO's `content_type_guess`, the
+  first 4 KiB read through `read_head`, which does not block on a FIFO) is
+  on the explicit `SAFE_TYPES` list (common image, audio and video formats,
+  PDF, plain text: whole MIME families are not trusted, they include
+  PostScript and playlists), and GIO does not call it executable
+  (`text/plain` itself is exempt: GIO counts every text type as a possible
+  script); otherwise it is `AskFile`. Both ask with
+  `DocWindow::confirm_open`, an `adw::AlertDialog` with the reason, what is
+  opened (`shown_path`/`shown_uri`, hidden characters written out), Cancel
+  as the default and "Open Anyway" as destructive. Every link's
   tooltip says what a click does. Gotcha: an `AlertDialog` heading that
   wraps makes libadwaita print "Trying to measure GtkLabel ... needs at
   least" warnings, so the heading is kept short ("Open Dangerous
@@ -749,6 +783,36 @@ Things learned the hard way; add to this list when you learn another.
   the budget counts it once.
 - `read_limited` checks the path, opens with `O_NONBLOCK` (a file swapped
   for a FIFO cannot block the open) and checks the opened file again.
+- A linked local file is looked at (`file_facts`: `stat`, GIO type
+  sniffing of its first 4 KiB) off the GUI thread, on a thread of its own
+  (`file_facts_in_background`; the result comes back through
+  `MainContext::invoke` with the callback in a `glib::thread_guard::
+  ThreadGuard`), because a file on a stalled mount can block any time.
+  Do not use `gio::spawn_blocking` for that: its thread pool is shared
+  with (and rate-limits) GIO's own I/O and the document loading, so a few
+  hung reads would stall them. Tooltips cache the result per path
+  (`Session::file_checks`, "Checking the file…" meanwhile, then
+  `trigger_tooltip_query`); a click always checks again before acting.
+- Slow graphics: once the next block has waited `progressive::STALL_MS`
+  (1 s) with all of its graphics submitted, `Session::force_stalled` puts it
+  on the page anyway (`Progress::force_next`); each missing graphic is a
+  `ScaledTexture::pending` spinner (`layout::pending_size`) with
+  `Held::Pending`, filled in by `redraw_slot` when its result arrives (or
+  `Held::Failed` with the reason, `ScaledTexture::show_failure`, sized to
+  the message). `restart_run` re-renders pending graphics, not failed ones.
+  `Pool::rescue` (called every poll) starts a worker for each one busy
+  with a single job for `STALL_MS` while jobs are queued, at most
+  `MAX_EXTRA_WORKERS` beyond the pool's own; a worker that finishes while
+  more non-stuck workers run than the pool needs stops. The pool's spawner
+  holds the `deliver` callback, so `Pool::cancel` drops it (else the
+  results channel would never close).
+- `tests/no_network.rs` searches `src/*.rs` as text for `std::net`, so the
+  sources never name it, not even for `Ipv4Addr`: `links::is_local_ipv4`
+  takes the address as octets.
+- Pango's "show ignorables" (`PangoShowFlags::IGNORABLES`) draws
+  bidirectional controls as boxes but still applies them (the text stays
+  reordered, and an override in inline code reorders the rest of the line),
+  so hidden characters in code are replaced by `<U+XXXX>` text instead.
 - `Session::budget` is the document budget as a field only so the GUI unit
   test can lower it (a real 1 GiB document would be too heavy for a test).
 - Headless GUI runs: start `Xvfb :77 &` and run with `DISPLAY=:77

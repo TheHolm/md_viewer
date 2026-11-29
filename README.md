@@ -54,7 +54,11 @@ inline code, block quotes, ordered/unordered and task lists, horizontal
 rules, and:
 
 * **Code blocks** as cards with their language and a copy-to-clipboard
-  button; long lines scroll sideways.
+  button; long lines scroll sideways. Characters that are invisible or
+  reorder the text (bidirectional controls, zero-width and control
+  characters) are shown written out as `<U+202E>` in code, and a code block
+  containing any says so ("⚠ hidden characters"); the copy button copies
+  the code exactly as written.
 * **Tables** as real grids: shaded header, striped rows, column alignment,
   formatting inside cells, and long cells wrapped. Tables wider than the
   window scroll sideways.
@@ -69,10 +73,12 @@ rules, and:
   fetches anything from the network), Markdown files open in the viewer,
   relative paths resolve against the document, and `#fragment` links scroll
   to the matching heading. Local images, PDFs, plain text, audio and video
-  open in their application; any other local file asks first, saying why
-  it is potentially dangerous. Other link types (`javascript:`, `data:`,
-  `ftp:`, ...) are never opened. Hovering a link says what clicking it
-  does.
+  in common formats open in their application; any other local file asks
+  first, saying why it is potentially dangerous. So do web links that hide
+  their real site behind a user name or lead to your own computer or local
+  network, and `mailto:` links that ask the mail client to attach a file.
+  Other link types (`javascript:`, `data:`, `ftp:`, ...) are never opened.
+  Hovering a link says what clicking it does.
 * **Local images**: `![alt](path)` is loaded from disk and shown - alone on
   a line scaled to the window width, inline with the text at about the line
   height, or inside a table cell. Relative paths resolve against the
@@ -206,3 +212,9 @@ Planned features. Known bugs are listed in `BUGS.md`.
   size on monitors with different DPI, from the monitor's size in
   millimetres; today they keep their logical size, as GNOME does.
 * Package as Flatpak and publish on Flathub.
+* Sandbox the parsing and rendering: run it in a separate process of the
+  viewer that has no network access and cannot write files or start
+  programs (Landlock and seccomp on Linux, Capsicum on FreeBSD), talking to
+  the window over a pipe, so a bug in a parser or decoder cannot reach the
+  user's files. Killing that process would also give rendering a real time
+  limit.

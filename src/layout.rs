@@ -351,3 +351,15 @@ pub fn refresh_delay(
         Some(since) => Some(interval - since),
     }
 }
+
+/// The height of a text line relative to the text size, for sizing the
+/// spinner that stands in for a graphic still being rendered.
+pub const LINE_HEIGHT: f64 = 1.2;
+
+/// The side, in logical pixels, of the square spinner standing in for a
+/// graphic still being rendered when its block goes on the page: `lines`
+/// text lines of `font_px` at `zoom`. Its real size is only known once it
+/// arrives, so the page below it may move then.
+pub fn pending_size(font_px: f32, zoom: f32, lines: f64) -> f64 {
+    f64::from(font_px) * f64::from(zoom) * LINE_HEIGHT * lines
+}

@@ -105,24 +105,49 @@ pub struct FileFacts {
     pub can_be_executable: bool,
 }
 
-/// Content types a local file may have to be opened without asking:
-/// whole families (`image/`, `audio/`, `video/`) or exact types.
-const SAFE_TYPE_PREFIXES: &[&str] = &["image/", "audio/", "video/"];
-
-/// Exact content types that are safe to open without asking.
-const SAFE_TYPES: &[&str] = &["application/pdf", "text/plain"];
-
-/// Content types that are never safe despite their family: an SVG can carry
-/// scripts (and often opens in a browser).
-const UNSAFE_TYPES: &[&str] = &["image/svg+xml", "image/svg+xml-compressed"];
+/// Content types a local file may have to be opened without asking: the
+/// common, well-tested image, document, audio and video formats, listed one
+/// by one. Whole families are not trusted: `image/` includes PostScript
+/// (`image/x-eps`, opened by Ghostscript) and editor formats with large
+/// parsers (`image/x-xcf`, `image/vnd.djvu`, `image/x-psd`, `image/wmf`),
+/// and `audio/`/`video/` include playlists (`audio/x-mpegurl`,
+/// `audio/x-scpls`, `video/x-ms-asf`, ...) that make the player fetch URLs.
+/// Anything else asks first.
+const SAFE_TYPES: &[&str] = &[
+    "application/pdf",
+    "text/plain",
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/x-vorbis+ogg",
+    "audio/x-opus+ogg",
+    "audio/opus",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/vnd.wave",
+    "audio/aac",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/webm",
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "video/x-theora+ogg",
+    "video/x-matroska",
+    "video/quicktime",
+    "video/mpeg",
+];
 
 /// True if `content_type` is on the safe list.
 fn is_safe_type(content_type: &str) -> bool {
-    !UNSAFE_TYPES.contains(&content_type)
-        && (SAFE_TYPES.contains(&content_type)
-            || SAFE_TYPE_PREFIXES
-                .iter()
-                .any(|prefix| content_type.starts_with(prefix)))
+    SAFE_TYPES.contains(&content_type)
 }
 
 /// Why opening the local file `name` (described by `facts`) is potentially
@@ -173,6 +198,117 @@ pub fn local_file_risk(name: &str, facts: &FileFacts) -> Option<String> {
     None
 }
 
+/// The `mailto:` parameters a link may set without asking: who the email
+/// goes to, its subject and its text. Anything else (`attach=`,
+/// `attachment=`, client-specific headers) could make the mail client attach
+/// a local file or change how the email is sent, and a document has no
+/// business doing that.
+const SAFE_MAIL_KEYS: &[&str] = &["to", "cc", "bcc", "subject", "body"];
+
+/// Why handing the `mailto:` URL `url` to the mail client is potentially
+/// dangerous, or `None` if it only names recipients, a subject and a body.
+/// Parameter names are compared percent-decoded and ignoring case, so
+/// `%61ttach` and `ATTACH` are caught too; an address that hides a `?` (as
+/// `%3F`) is not trusted either.
+pub fn mail_risk(url: &str) -> Option<String> {
+    let Ok(parsed) = Url::parse(url) else {
+        return Some("it is not a valid mail link".to_string());
+    };
+    let address = percent_encoding::percent_decode_str(parsed.path()).decode_utf8_lossy();
+    if address.contains('?') {
+        return Some(
+            "its address hides extra parameters for the mail client, which could attach files"
+                .to_string(),
+        );
+    }
+    for (key, value) in parsed.query_pairs() {
+        let lower = key.to_lowercase();
+        if SAFE_MAIL_KEYS.contains(&lower.as_str()) {
+            continue;
+        }
+        if lower.starts_with("attach") {
+            return Some(format!(
+                "it asks the mail client to attach the file {}",
+                crate::hidden::display_safe(&value)
+            ));
+        }
+        return Some(format!(
+            "it passes \"{}\" to the mail client, which could attach files or change how the email is sent",
+            crate::hidden::display_safe(&key)
+        ));
+    }
+    None
+}
+
+/// Why handing the web URL `url` to the browser is potentially dangerous,
+/// or `None` if it is an ordinary link to a site on the internet. A user
+/// name before the host (`https://bank.example%2F@evil.example/`) hides
+/// where the link really goes; a host on this computer or the local network
+/// (`localhost`, a loopback, private, link-local or unique-local address, a
+/// `.local` name, a name without a dot) lets a document make the browser
+/// send requests to services its author could not reach.
+pub fn web_risk(url: &str) -> Option<String> {
+    let Ok(parsed) = Url::parse(url) else {
+        return Some("it is not a valid web address".to_string());
+    };
+    let host = crate::hidden::display_safe(parsed.host_str().unwrap_or(""));
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Some(format!(
+            "its address hides where it really goes behind a user name: it opens {host}"
+        ));
+    }
+    if parsed.host().is_none_or(|host| is_local_host(&host)) {
+        return Some(format!(
+            "it opens {host}, on your computer or local network, which the document's author could not reach directly"
+        ));
+    }
+    None
+}
+
+/// True if `host` is this computer or on the local network (see
+/// [`web_risk`]).
+fn is_local_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(name) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost"
+                || !name.contains('.')
+                || [".localhost", ".local", ".lan", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+        url::Host::Ipv4(address) => is_local_ipv4(address.octets()),
+        url::Host::Ipv6(address) => {
+            let first = address.segments()[0];
+            address.is_loopback()
+                || address.is_unspecified()
+                || first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfe80
+                || first & 0xffc0 == 0xfec0
+                || address
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| is_local_ipv4(mapped.octets()))
+        }
+    }
+}
+
+/// True if the IPv4 address `octets` is this computer (`127.0.0.0/8`,
+/// `0.0.0.0/8`), on a private (`10/8`, `172.16/12`, `192.168/16`),
+/// link-local (`169.254/16`) or carrier-grade NAT network (`100.64/10`, used
+/// by VPNs such as Tailscale), or the broadcast address. (The address is
+/// passed as octets: the viewer's sources never name the standard library's
+/// networking module, see `tests/no_network.rs`.)
+fn is_local_ipv4(octets: [u8; 4]) -> bool {
+    match octets {
+        [127 | 0 | 10, ..] => true,
+        [172, second, ..] => (16..32).contains(&second),
+        [192, 168, ..] | [169, 254, ..] => true,
+        [100, second, ..] => (64..128).contains(&second),
+        [255, 255, 255, 255] => true,
+        _ => false,
+    }
+}
+
 /// What clicking a link does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkAction {
@@ -189,6 +325,9 @@ pub enum LinkAction {
     /// Ask before opening a potentially dangerous local file, for this
     /// reason.
     AskFile(PathBuf, String),
+    /// Ask before handing a potentially dangerous web or mail URL to its
+    /// application, for this reason (see [`web_risk`], [`mail_risk`]).
+    AskUri(String, String),
     /// The local file does not exist.
     Missing(PathBuf),
     /// Never opened, for this reason.
@@ -204,8 +343,14 @@ pub fn link_action(
     facts: impl FnOnce(&Path) -> Option<FileFacts>,
 ) -> LinkAction {
     match resolved {
-        Resolved::Web(url) => LinkAction::Browse(url),
-        Resolved::Mail(url) => LinkAction::Mail(url),
+        Resolved::Web(url) => match web_risk(&url) {
+            Some(reason) => LinkAction::AskUri(url, reason),
+            None => LinkAction::Browse(url),
+        },
+        Resolved::Mail(url) => match mail_risk(&url) {
+            Some(reason) => LinkAction::AskUri(url, reason),
+            None => LinkAction::Mail(url),
+        },
         Resolved::Markdown(path, fragment) => LinkAction::Markdown(path, fragment),
         Resolved::Anchor(fragment) => LinkAction::Anchor(fragment),
         Resolved::Refused(reason) => LinkAction::Refused(reason),
@@ -226,29 +371,61 @@ pub fn link_action(
     }
 }
 
+/// `path` as shown to the user: hidden characters written out
+/// ([`crate::hidden::display_safe`]).
+pub fn shown_path(path: &Path) -> String {
+    crate::hidden::display_safe(&path.display().to_string())
+}
+
+/// `uri` as shown to the user: percent-decoded, so an `attach=` path or a
+/// subject is readable, with hidden characters written out.
+pub fn shown_uri(uri: &str) -> String {
+    crate::hidden::display_safe(&percent_encoding::percent_decode_str(uri).decode_utf8_lossy())
+}
+
 /// The tooltip of a link whose click does `action`: what will happen, so
 /// refused and dangerous links are clear before clicking. `dest` is the
-/// destination as written.
+/// destination as written. Everything taken from the document or the file
+/// system is shown with its hidden characters written out, so a crafted
+/// name cannot reorder or add lines to the tooltip.
 pub fn link_tooltip(dest: &str, action: &LinkAction) -> String {
+    let safe = crate::hidden::display_safe;
     match action {
-        LinkAction::Browse(url) => format!("Open in browser: {url}"),
+        LinkAction::Browse(url) => {
+            let host = Url::parse(url)
+                .ok()
+                .and_then(|url| url.host_str().map(safe))
+                .unwrap_or_default();
+            format!("Open {host} in the browser\n{}", safe(url))
+        }
         LinkAction::Mail(url) => format!(
             "Write an email to {}",
-            url.strip_prefix("mailto:").unwrap_or(url)
+            shown_uri(url.strip_prefix("mailto:").unwrap_or(url))
         ),
-        LinkAction::Markdown(path, _) => format!("Open in MD Viewer: {}", path.display()),
-        LinkAction::Anchor(_) => format!("Go to section: {dest}"),
+        LinkAction::Markdown(path, _) => format!("Open in MD Viewer: {}", shown_path(path)),
+        LinkAction::Anchor(_) => format!("Go to section: {}", safe(dest)),
         LinkAction::OpenFile(path) => {
-            format!("Open with the default application: {}", path.display())
+            format!("Open with the default application: {}", shown_path(path))
         }
         LinkAction::AskFile(path, reason) => format!(
             "⚠ Potentially dangerous: {reason}. Asks before opening.\n{}",
-            path.display()
+            shown_path(path)
         ),
-        LinkAction::Missing(path) => format!("File not found: {}", path.display()),
-        LinkAction::Refused(reason) => format!("Not opened: {reason}\n{dest}"),
-        LinkAction::Nothing => dest.to_string(),
+        LinkAction::AskUri(uri, reason) => format!(
+            "⚠ Potentially dangerous: {reason}. Asks before opening.\n{}",
+            shown_uri(uri)
+        ),
+        LinkAction::Missing(path) => format!("File not found: {}", shown_path(path)),
+        LinkAction::Refused(reason) => format!("Not opened: {reason}\n{}", safe(dest)),
+        LinkAction::Nothing => safe(dest),
     }
+}
+
+/// The tooltip of a link to the local file `path` while the file is still
+/// being looked at (in the background, so a slow or stalled disk never
+/// freezes the window).
+pub fn checking_tooltip(path: &Path) -> String {
+    format!("Checking the file…\n{}", shown_path(path))
 }
 
 /// Resolves `src`, a Markdown image destination, against `document` (the path

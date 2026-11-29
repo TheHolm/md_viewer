@@ -5,8 +5,10 @@
 //! worker threads ([`Pool`]) that works through them in that order, and the
 //! GUI appends each block to the page as soon as it and every block before
 //! it are complete ([`Progress`]). Content is only ever added at the end, so
-//! nothing already on the page moves when a graphic arrives. The page is
-//! revealed once the first screen is full ([`Phase`]).
+//! nothing already on the page moves when a graphic arrives - unless a block
+//! waited [`STALL_MS`] for a slow graphic and was put on the page without it
+//! ([`Progress::force_next`]). The page is revealed once the first screen is
+//! full ([`Phase`]).
 //!
 //! Zooming re-renders the graphics through the same pool, visible ones
 //! first ([`zoom_order`]); results of an older run are told apart by a
@@ -18,6 +20,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Calls `visit` for every graphic in `blocks`, in document order (formulas
 /// and local images in text, then formulas and images in table cells row by
@@ -277,9 +280,10 @@ pub fn plan_budget(held: &[Held], budget: usize) -> (Vec<usize>, Vec<usize>) {
 }
 
 /// Tracks which graphics have been rendered and which blocks are on the
-/// page. Blocks go on the page strictly in order, and only once all of their
-/// graphics are rendered, so a slow graphic holds back the blocks after it
-/// but nothing on the page ever moves.
+/// page. Blocks go on the page strictly in order, and normally only once all
+/// of their graphics are rendered, so nothing on the page moves; a block
+/// held back too long by a slow graphic can be put on the page without it
+/// ([`Progress::force_next`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
     /// The block each graphic (by id) belongs to.
@@ -335,6 +339,21 @@ impl Progress {
             self.shown += 1;
         }
         start..self.shown
+    }
+
+    /// Puts the next block on the page even though some of its graphics
+    /// are still missing, and returns its index (`None` once every block is
+    /// shown). Used when a graphic is slow ([`STALL_MS`]): the block goes on
+    /// the page with a spinner in place of each missing graphic, which is
+    /// filled in when it arrives, so one slow file does not hold back the
+    /// rest of the document. Graphics completed later in a block shown this
+    /// way are still recorded by [`Progress::complete`].
+    pub fn force_next(&mut self) -> Option<usize> {
+        if self.all_shown() {
+            return None;
+        }
+        self.shown += 1;
+        Some(self.shown - 1)
     }
 
     /// True once every block is on the page.
@@ -415,6 +434,18 @@ impl Phase {
     }
 }
 
+/// How long, in milliseconds, the next block may wait for its graphics
+/// (once they have all been handed to the workers) before it goes on the
+/// page without them (see [`Progress::force_next`]), and how long a worker
+/// may spend on one graphic before the pool counts it as stuck and starts
+/// another worker in its place (see [`Pool::rescue`]).
+pub const STALL_MS: u64 = 1000;
+
+/// The most workers a pool starts beyond its own to stand in for stuck ones
+/// (see [`Pool::rescue`]), so a document full of files that never answer
+/// cannot make the viewer start threads without end.
+pub const MAX_EXTRA_WORKERS: usize = 16;
+
 /// How long opening a document may take before the centre spinner appears,
 /// in milliseconds, so it does not flash for documents that load at once.
 pub const SPINNER_DELAY_MS: u64 = 150;
@@ -436,13 +467,22 @@ pub fn worker_count(cpus: usize, jobs: usize) -> usize {
 /// wakes any that are waiting; a result finished at that very moment may
 /// still be delivered, so callers tag results with a generation and drop
 /// stale ones.
+///
+/// A worker reading a file that never answers (a stalled network mount)
+/// cannot be interrupted; [`Pool::rescue`] starts another worker in its
+/// place so the rest of the document still renders.
 pub struct Pool {
     /// The queue, wake-up channel and cancellation flag the workers share.
     shared: Arc<Shared>,
+    /// Starts one more worker; dropped on cancelling, so a cancelled pool
+    /// no longer holds the `deliver` callback (whose channel then closes
+    /// once the workers are gone).
+    spawn: std::cell::RefCell<Option<Box<dyn Fn()>>>,
 }
 
 /// The state the workers of a [`Pool`] share: the job queue, a condition
-/// variable to wait on when it is empty, and the cancellation flag.
+/// variable to wait on when it is empty, the cancellation flag and what
+/// each worker is doing.
 struct Shared {
     /// The jobs still to render, taken from the front.
     queue: Mutex<VecDeque<Job>>,
@@ -450,6 +490,23 @@ struct Shared {
     condvar: Condvar,
     /// Set to stop the workers.
     cancelled: AtomicBool,
+    /// The workers and when each started its current job.
+    workers: Mutex<Workers>,
+    /// How many workers the pool runs when none is stuck.
+    target: usize,
+    /// How long a worker may spend on one job before it counts as stuck.
+    stuck_after: Duration,
+}
+
+/// The workers of a pool (see [`Shared::workers`]).
+#[derive(Default)]
+struct Workers {
+    /// How many workers are running.
+    live: usize,
+    /// When each busy worker (by number) started its current job.
+    busy: std::collections::HashMap<usize, Instant>,
+    /// The number of the next worker started.
+    next: usize,
 }
 
 impl Shared {
@@ -499,6 +556,76 @@ impl Shared {
         self.cancelled.store(true, Ordering::Relaxed);
         self.condvar.notify_all();
     }
+
+    /// The workers' bookkeeping, locked.
+    fn workers(&self) -> std::sync::MutexGuard<'_, Workers> {
+        self.workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Registers a new worker and returns its number.
+    fn join(&self) -> usize {
+        let mut workers = self.workers();
+        workers.live += 1;
+        workers.next += 1;
+        workers.next - 1
+    }
+
+    /// How many of `workers` have spent [`Shared::stuck_after`] or longer
+    /// on their current job.
+    fn stuck(&self, workers: &Workers) -> usize {
+        workers
+            .busy
+            .values()
+            .filter(|since| since.elapsed() >= self.stuck_after)
+            .count()
+    }
+
+    /// Called by worker `number` when it finished a job: true if it should
+    /// stop because the pool has more workers that are not stuck than it
+    /// needs (one was started in its place while it was stuck).
+    fn finished(&self, number: usize) -> bool {
+        let mut workers = self.workers();
+        workers.busy.remove(&number);
+        if workers.live.saturating_sub(self.stuck(&workers)) > self.target {
+            workers.live -= 1;
+            return true;
+        }
+        false
+    }
+
+    /// Called by worker `number` when it stops for good.
+    fn leave(&self, number: usize) {
+        let mut workers = self.workers();
+        workers.busy.remove(&number);
+        workers.live = workers.live.saturating_sub(1);
+    }
+}
+
+/// The body of one worker thread (number `number`): renders jobs until the
+/// pool is cancelled, or until it finishes a job while the pool has more
+/// workers than it needs.
+fn work(
+    shared: &Shared,
+    number: usize,
+    deliver: &(dyn Fn(usize, Rendered) + Send + Sync),
+    render: &(dyn Fn(&Graphic) -> Rendered + Send + Sync),
+) {
+    loop {
+        let Some(job) = shared.next_job() else {
+            return shared.leave(number);
+        };
+        shared.workers().busy.insert(number, Instant::now());
+        let rendered = render_caught(|| render(&job.graphic));
+        if shared.cancelled.load(Ordering::Relaxed) {
+            return shared.leave(number);
+        }
+        deliver(job.id, rendered);
+        if shared.finished(number) {
+            return;
+        }
+    }
 }
 
 impl Pool {
@@ -525,27 +652,46 @@ impl Pool {
         deliver: impl Fn(usize, Rendered) + Send + Sync + 'static,
         render: impl Fn(&Graphic) -> Rendered + Send + Sync + 'static,
     ) -> Pool {
-        let render = Arc::new(render);
+        let stuck_after = Duration::from_millis(STALL_MS);
+        Pool::start_stalling(jobs, threads, stuck_after, deliver, render)
+    }
+
+    /// [`Pool::start_with`], with a worker counting as stuck after
+    /// `stuck_after` on one job (see [`Pool::rescue`]) instead of
+    /// [`STALL_MS`], so tests need not wait.
+    fn start_stalling(
+        jobs: Vec<Job>,
+        threads: usize,
+        stuck_after: Duration,
+        deliver: impl Fn(usize, Rendered) + Send + Sync + 'static,
+        render: impl Fn(&Graphic) -> Rendered + Send + Sync + 'static,
+    ) -> Pool {
+        let threads = threads.max(1);
+        let render: Arc<dyn Fn(&Graphic) -> Rendered + Send + Sync> = Arc::new(render);
+        let deliver: Arc<dyn Fn(usize, Rendered) + Send + Sync> = Arc::new(deliver);
         let shared = Arc::new(Shared {
             queue: Mutex::new(VecDeque::from(jobs)),
             condvar: Condvar::new(),
             cancelled: AtomicBool::new(false),
+            workers: Mutex::new(Workers::default()),
+            target: threads,
+            stuck_after,
         });
-        let deliver = Arc::new(deliver);
-        for _ in 0..threads.max(1) {
-            let (shared, deliver, render) = (shared.clone(), deliver.clone(), render.clone());
-            std::thread::spawn(move || loop {
-                let Some(job) = shared.next_job() else {
-                    return;
-                };
-                let rendered = render_caught(|| render(&job.graphic));
-                if shared.cancelled.load(Ordering::Relaxed) {
-                    return;
-                }
-                deliver(job.id, rendered);
-            });
+        let spawn = {
+            let shared = shared.clone();
+            move || {
+                let (shared, deliver, render) = (shared.clone(), deliver.clone(), render.clone());
+                let number = shared.join();
+                std::thread::spawn(move || work(&shared, number, &*deliver, &*render));
+            }
+        };
+        for _ in 0..threads {
+            spawn();
         }
-        Pool { shared }
+        Pool {
+            shared,
+            spawn: std::cell::RefCell::new(Some(Box::new(spawn))),
+        }
     }
 
     /// Adds `jobs` to the back of the queue, waking the workers (see
@@ -557,6 +703,45 @@ impl Pool {
     /// Stops the workers (see [`Pool`] for results already on their way).
     pub fn cancel(&self) {
         self.shared.cancel();
+        self.spawn.replace(None);
+    }
+
+    /// Starts a worker in place of each one stuck on a single job for
+    /// [`STALL_MS`] or longer (a file that never answers), while jobs are
+    /// waiting in the queue, so the rest of the document still renders. At
+    /// most [`MAX_EXTRA_WORKERS`] workers are added beyond the pool's own;
+    /// a stuck worker that finally finishes stops if it is no longer needed.
+    /// Returns how many workers were started.
+    pub fn rescue(&self) -> usize {
+        let waiting = !self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        if !waiting {
+            return 0;
+        }
+        let missing = {
+            let workers = self.shared.workers();
+            let stuck = self.shared.stuck(&workers);
+            let healthy = workers.live.saturating_sub(stuck);
+            let room = (self.shared.target + MAX_EXTRA_WORKERS).saturating_sub(workers.live);
+            self.shared.target.saturating_sub(healthy).min(room)
+        };
+        let spawn = self.spawn.borrow();
+        let Some(spawn) = spawn.as_ref() else {
+            return 0;
+        };
+        for _ in 0..missing {
+            spawn();
+        }
+        missing
+    }
+
+    /// How many workers are running.
+    pub fn workers(&self) -> usize {
+        self.shared.workers().live
     }
 }
 
@@ -582,7 +767,6 @@ impl Drop for Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     /// A math job with id `id`.
     fn job(id: usize) -> Job {
@@ -656,8 +840,7 @@ mod tests {
     }
 
     /// Cancelling a pool whose workers are going to sleep on an empty
-    /// queue stops every worker: each drops its share of the pool's state
-    /// promptly. Repeated many times, since the race this guards against
+    /// queue stops every worker: each leaves the pool promptly. Repeated many times, since the race this guards against
     /// (a cancel landing between a worker's check and its wait) is rare.
     #[test]
     fn cancel_never_strands_a_waiting_worker() {
@@ -665,10 +848,93 @@ mod tests {
             let pool = Pool::start_with(Vec::new(), 2, |_, _| {}, |_| Err(String::new()));
             pool.cancel();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while Arc::strong_count(&pool.shared) > 1 {
+            while pool.workers() > 0 {
                 assert!(Instant::now() < deadline, "a worker never stopped");
                 std::thread::yield_now();
             }
         }
+    }
+
+    /// Waits (up to ten seconds) until `done` is true.
+    fn wait_for(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A worker stuck on one job (a file that never answers) gets a
+    /// replacement once it has been busy long enough, so the jobs behind
+    /// it are still delivered; when the stuck job finally finishes, its
+    /// result is delivered too and the extra worker stops.
+    #[test]
+    fn rescue_replaces_a_stuck_worker() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        let gate = Arc::new(AtomicBool::new(false));
+        let open = gate.clone();
+        let pool = Pool::start_stalling(
+            (0..4).map(job).collect(),
+            1,
+            Duration::from_millis(20),
+            move |id, _| {
+                let _ = sender.lock().unwrap().send(id);
+            },
+            move |graphic| {
+                if matches!(graphic, Graphic::Math { tex, .. } if tex == "x_0") {
+                    while !open.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                Err(String::new())
+            },
+        );
+        wait_for(|| !pool.shared.workers().busy.is_empty());
+        assert_eq!(pool.rescue(), 0, "not stuck long enough yet");
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(pool.rescue(), 1);
+        assert_eq!(pool.workers(), 2);
+        let mut ids: Vec<usize> = (0..3)
+            .map(|_| receiver.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(pool.rescue(), 0, "nothing is waiting in the queue");
+        gate.store(true, Ordering::Relaxed);
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(10)).unwrap(), 0);
+        wait_for(|| pool.workers() == 1);
+    }
+
+    /// However many workers get stuck, a pool adds at most
+    /// [`MAX_EXTRA_WORKERS`] beyond its own; cancelling it lets every
+    /// worker stop once its job returns.
+    #[test]
+    fn rescue_is_capped() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let open = gate.clone();
+        let pool = Pool::start_stalling(
+            (0..40).map(job).collect(),
+            2,
+            Duration::ZERO,
+            |_, _| {},
+            move |_| {
+                while !open.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(String::new())
+            },
+        );
+        let mut started = 0;
+        for _ in 0..100 {
+            started += pool.rescue();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(started, MAX_EXTRA_WORKERS);
+        assert_eq!(pool.workers(), 2 + MAX_EXTRA_WORKERS);
+        pool.cancel();
+        assert_eq!(pool.rescue(), 0, "a cancelled pool starts nothing");
+        gate.store(true, Ordering::Relaxed);
+        wait_for(|| pool.workers() == 0);
     }
 }

@@ -210,6 +210,30 @@ fn progress_shows_blocks_in_order() {
     assert_eq!(progress.take_ready(), 7..7);
 }
 
+/// A block waiting for a slow graphic can be put on the page without it:
+/// the blocks after it then follow as usual, the late graphic still counts
+/// as shown when it arrives, and nothing is left to force at the end.
+#[test]
+fn progress_forces_a_stalled_block() {
+    let mut blocks = render(DOCUMENT);
+    let jobs = jobs(&mut blocks);
+    let mut progress = Progress::new(blocks.len(), &jobs);
+    progress.complete(1);
+    progress.complete(2);
+    // The text waits for formula 0, which never comes: force it.
+    assert_eq!(progress.take_ready(), 0..0);
+    assert_eq!(progress.force_next(), Some(0));
+    assert!(progress.is_shown(0));
+    // The table and the blank line follow; the diagram waits again.
+    assert_eq!(progress.take_ready(), 1..3);
+    progress.complete(0);
+    assert!(progress.is_shown(0));
+    assert_eq!(progress.take_ready(), 3..3);
+    while progress.force_next().is_some() {}
+    assert!(progress.all_shown());
+    assert_eq!(progress.force_next(), None);
+}
+
 /// A document without graphics can be shown all at once; an empty one is
 /// shown from the start.
 #[test]

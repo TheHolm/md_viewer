@@ -12,7 +12,7 @@ use clap::Parser;
 use gtk4::glib::translate::IntoGlib;
 use gtk4::{gdk, gio, glib, pango};
 use md_viewer::graphics::{self, Image, RasterSettings, Rendered};
-use md_viewer::links::{self, Anchors, LinkAction, LinkRanges};
+use md_viewer::links::{self, Anchors, FileFacts, LinkAction, LinkRanges, Resolved};
 use md_viewer::progressive::{self, Job, Phase, Pool, Progress};
 use md_viewer::search::{self, Matcher, SearchMode, Unit};
 use md_viewer::zoom::{self, Zoom};
@@ -166,11 +166,17 @@ const QUIT_SIGNALS: [i32; 2] = [2, 15];
 
 /// Makes SIGINT (Ctrl+C in a terminal) and SIGTERM quit the application
 /// cleanly through the main loop instead of killing the process outright.
+/// The windows are closed first, so they disappear at once even if the
+/// process itself cannot end yet (a thread stuck reading a file on a FUSE
+/// mount that never answers keeps it alive until the mount answers).
 fn quit_on_signals(app: &adw::Application) {
     for signal in QUIT_SIGNALS {
         let app = app.downgrade();
         glib_unix::unix_signal_add_local(signal, move || {
             if let Some(app) = app.upgrade() {
+                for window in app.windows() {
+                    window.close();
+                }
                 app.quit();
             }
             glib::ControlFlow::Continue
@@ -311,12 +317,49 @@ enum Held {
     /// Not drawn because the graphics near the view already fill the
     /// document's budget; says so in its place.
     Limited,
+    /// Still being rendered: its block went on the page without waiting
+    /// for it (see [`Session::force_stalled`]), and a spinner stands in
+    /// until it arrives.
+    Pending,
+    /// Was still being rendered when its block went on the page, then
+    /// failed; says why in its place.
+    Failed,
 }
+
+/// How many text lines square the spinner is that stands in for a display
+/// formula, diagram or standalone image still being rendered (inline ones
+/// get one line).
+const BLOCK_PENDING_LINES: f64 = 2.0;
 
 /// What a graphic over the document's memory budget shows in its place.
 const DOCUMENT_LIMIT_MESSAGE: &str = "can't render: document memory limit reached";
 
 impl Slot {
+    /// A slot for a graphic shown by `texture` at buffer `offset`, with its
+    /// baseline `rise` tag (inline math), its index among the resizable
+    /// pictures (diagrams and standalone images) and its `depth` below the
+    /// baseline; it holds no pixels until the session records them.
+    fn new(
+        texture: ScaledTexture,
+        rise: Option<gtk4::TextTag>,
+        picture: Option<usize>,
+        offset: i32,
+        depth: f32,
+    ) -> Slot {
+        Slot {
+            texture,
+            rise,
+            picture,
+            offset,
+            depth: Cell::new(depth),
+            bytes: Cell::new(0),
+            size: Cell::new(0),
+            key: Cell::new(0),
+            arrived: Cell::new(0),
+            held: Cell::new(Held::Drawn),
+        }
+    }
+
     /// Shows `image` in place of the current picture.
     fn apply(&self, image: &Image, resizable: &Resizable) {
         self.texture.set_image(image);
@@ -566,6 +609,13 @@ struct Session {
     /// A weak handle to this session, set once it is wrapped in `Rc`, so
     /// callbacks attached to child widgets (table-cell labels) can reach it.
     weak_self: RefCell<Option<Weak<Session>>>,
+    /// What link tooltips found out about local files, by path (see
+    /// [`Session::link_tooltip`]).
+    file_checks: RefCell<std::collections::HashMap<PathBuf, FileCheck>>,
+    /// The next block, while it waits for graphics that have all been
+    /// handed to the workers, and since when (see
+    /// [`Session::force_stalled`]).
+    stalled: Cell<Option<(usize, std::time::Instant)>>,
 }
 
 impl Session {
@@ -714,10 +764,18 @@ impl Session {
             self.outstanding
                 .set(self.outstanding.get().saturating_sub(1));
             if self.progress.borrow().is_shown(id) {
-                if let (Ok(image), Some(Some(slot))) = (&rendered, self.slots.borrow().get(id)) {
-                    self.redraw_slot(slot, image);
-                    if self.anchor.borrow().is_some() {
-                        self.hold_anchor();
+                if let Some(Some(slot)) = self.slots.borrow().get(id) {
+                    match &rendered {
+                        Ok(image) => {
+                            self.redraw_slot(slot, image);
+                            if self.anchor.borrow().is_some() {
+                                self.hold_anchor();
+                            }
+                        }
+                        Err(reason) if slot.held.get() == Held::Pending => {
+                            self.fail_slot(slot, reason);
+                        }
+                        Err(_) => {}
                     }
                 }
             } else {
@@ -732,6 +790,10 @@ impl Session {
             }
         }
         self.append_ready();
+        self.force_stalled();
+        if let Some(pool) = self.pool.borrow().as_ref() {
+            pool.rescue();
+        }
         // Once the new lines are laid out, so distances from the view are
         // real.
         self.schedule_budget();
@@ -743,6 +805,70 @@ impl Session {
     /// Appends every block that is complete and follows the ones shown.
     fn append_ready(&self) {
         let ready = self.progress.borrow_mut().take_ready();
+        self.append_blocks(ready);
+    }
+
+    /// Puts the next block on the page without waiting any longer for its
+    /// graphics, once it has waited [`progressive::STALL_MS`] with all of
+    /// them handed to the workers (a file on a stalled mount, a very slow
+    /// diagram): its missing graphics show a spinner, filled in when they
+    /// arrive, and the blocks after it follow as usual. Nothing is forced
+    /// while a zoom is settling (that run's results were cancelled) or
+    /// while the block's graphics are not all submitted yet (they are
+    /// rendered lazily, not slowly).
+    fn force_stalled(&self) {
+        let next = {
+            let progress = self.progress.borrow();
+            (!progress.all_shown()).then(|| progress.shown())
+        };
+        let end = next.map(|next| self.jobs.partition_point(|job| job.block <= next));
+        let waiting = match (next, end) {
+            (Some(next), Some(end))
+                if self.rezoom.borrow().is_none() && self.frontier.get() >= end =>
+            {
+                next
+            }
+            _ => {
+                self.stalled.set(None);
+                return;
+            }
+        };
+        match self.stalled.get() {
+            Some((block, since)) if block == waiting => {
+                if since.elapsed() < Duration::from_millis(progressive::STALL_MS) {
+                    return;
+                }
+            }
+            _ => {
+                self.stalled.set(Some((waiting, std::time::Instant::now())));
+                return;
+            }
+        }
+        self.stalled.set(None);
+        let forced = self.progress.borrow_mut().force_next();
+        if let Some(block) = forced {
+            self.append_blocks(block..block + 1);
+            self.append_ready();
+        }
+    }
+
+    /// Shows in `slot`, a graphic that was still being rendered when its
+    /// block went on the page, why it could not be rendered (`reason`),
+    /// sized to the message.
+    fn fail_slot(&self, slot: &Slot, reason: &str) {
+        self.wake_ticks();
+        let text = format!("⚠ could not be rendered: {reason}");
+        let max_width = f64::from(self.view.width().max(1)) * 0.9;
+        slot.texture
+            .show_failure(self.view.upcast_ref(), &text, max_width);
+        let (width, height) = slot.texture.logical_size();
+        slot.depth.set(0.0);
+        slot.update_extras(width, height, &self.resizable);
+        slot.held.set(Held::Failed);
+    }
+
+    /// Appends the blocks `ready` (the next ones in order) to the page.
+    fn append_blocks(&self, ready: std::ops::Range<usize>) {
         if ready.is_empty() {
             return;
         }
@@ -1069,7 +1195,8 @@ impl Session {
                     continue;
                 };
                 let again = match slot.held.get() {
-                    Held::Drawn => false,
+                    // A pending graphic is already on its way.
+                    Held::Drawn | Held::Pending | Held::Failed => false,
                     Held::Dropped => true,
                     Held::Requested(asked) => asked != generation,
                     Held::Limited => {
@@ -1147,6 +1274,46 @@ impl Session {
         }
     }
 
+    /// The paintable for a graphic going on the page, and its image: the
+    /// rendered `result`, or - for a graphic still being rendered, whose
+    /// block went on the page without it (see [`Session::force_stalled`]) -
+    /// a spinner `lines` text lines square, filled in when the graphic
+    /// arrives. The reason for a graphic that failed (shown as its source or
+    /// placeholder instead).
+    fn graphic_texture<'a>(
+        &self,
+        result: &'a Option<Rendered>,
+        lines: f64,
+    ) -> Result<(ScaledTexture, Option<&'a Image>), &'a str> {
+        match result {
+            Some(Ok(image)) => Ok((ScaledTexture::new(image), Some(image))),
+            Some(Err(reason)) => Err(reason),
+            None => {
+                let size = layout::pending_size(self.base_px(), self.shown_zoom.get(), lines);
+                let texture = ScaledTexture::pending(size, size, self.view.upcast_ref());
+                Ok((texture, None))
+            }
+        }
+    }
+
+    /// The text size graphics are rendered for, in pixels at 100%.
+    fn base_px(&self) -> f32 {
+        self.settings.get().font_px
+    }
+
+    /// Records where the next graphic is shown: with its pixels if it is
+    /// rendered (`image`, see [`Session::add_graphic`]), or as still being
+    /// rendered, to be filled in when it arrives.
+    fn place_graphic(&self, image: Option<&Image>, slot: Slot) {
+        match image {
+            Some(image) => self.add_graphic(image, slot),
+            None => {
+                slot.held.set(Held::Pending);
+                self.add_slot(Some(slot));
+            }
+        }
+    }
+
     /// Appends block `index` to the page.
     fn insert_block(&self, index: usize) {
         let blocks = self.blocks.borrow();
@@ -1168,64 +1335,51 @@ impl Session {
     }
 
     /// Inserts a Mermaid diagram at the end of the buffer: the picture on a
-    /// white card, scaled down to fit the view. A diagram that could not be
-    /// rendered is shown as its source in a code block, with the reason.
+    /// white card, scaled down to fit the view (a spinner while it is still
+    /// being rendered, see [`Session::graphic_texture`]). A diagram that
+    /// could not be rendered is shown as its source in a code block, with
+    /// the reason.
     fn insert_diagram(&self, diagram: &Diagram) {
         let buffer = self.view.buffer();
-        match &diagram.image {
-            Some(Ok(image)) => {
-                let texture = ScaledTexture::new(image);
-                let picture = gtk4::Picture::for_paintable(&texture);
-                picture.set_can_shrink(true);
-                picture.set_content_fit(gtk4::ContentFit::Contain);
-                let card = gtk4::Box::builder()
-                    .css_classes(["md-diagram"])
-                    .halign(gtk4::Align::Start)
-                    .build();
-                card.append(&picture);
-                let offset = buffer.end_iter().offset();
-                let anchor = buffer.create_child_anchor(&mut buffer.end_iter());
-                self.view.add_child_at_anchor(&card, &anchor);
-                let labels = image
-                    .labels
-                    .iter()
-                    .filter(|label| !label.is_empty())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.add_diagram_entry(&card, labels, offset);
-                let mut pictures = self.resizable.pictures.borrow_mut();
-                self.add_graphic(
-                    image,
-                    Slot {
-                        texture,
-                        rise: None,
-                        picture: Some(pictures.len()),
-                        offset,
-                        depth: Cell::new(0.0),
-                        bytes: Cell::new(0),
-                        size: Cell::new(0),
-                        key: Cell::new(0),
-                        arrived: Cell::new(0),
-                        held: Cell::new(Held::Drawn),
-                    },
-                );
-                pictures.push((picture, image.logical_width(), image.logical_height()));
-            }
-            failed => {
+        let (texture, image) = match self.graphic_texture(&diagram.image, BLOCK_PENDING_LINES) {
+            Ok(shown) => shown,
+            Err(reason) => {
                 self.add_slot(None);
-                let reason = match failed {
-                    Some(Err(reason)) => reason.as_str(),
-                    _ => "not rendered",
-                };
                 insert_styled(&buffer, &diagram.source, &[Style::CodeBlock]);
                 insert_styled(
                     &buffer,
                     &format!("\n⚠ diagram could not be rendered: {reason}"),
                     &[Style::Image],
                 );
+                return;
             }
+        };
+        let picture = gtk4::Picture::for_paintable(&texture);
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk4::ContentFit::Contain);
+        let card = gtk4::Box::builder()
+            .css_classes(["md-diagram"])
+            .halign(gtk4::Align::Start)
+            .build();
+        card.append(&picture);
+        let offset = buffer.end_iter().offset();
+        let anchor = buffer.create_child_anchor(&mut buffer.end_iter());
+        self.view.add_child_at_anchor(&card, &anchor);
+        if let Some(image) = image {
+            let labels = image
+                .labels
+                .iter()
+                .filter(|label| !label.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.add_diagram_entry(&card, labels, offset);
         }
+        let (width, height) = texture.logical_size();
+        let mut pictures = self.resizable.pictures.borrow_mut();
+        let slot = Slot::new(texture, None, Some(pictures.len()), offset, 0.0);
+        self.place_graphic(image, slot);
+        pictures.push((picture, width, height));
     }
 
     /// Inserts a code card at the end of the buffer: a header with the
@@ -1240,7 +1394,7 @@ impl Session {
         self.add_label_entry(
             &text,
             LabelText {
-                text: code.text.clone(),
+                text: text.text().to_string(),
                 runs: Vec::new(),
                 links: Vec::new(),
             },
@@ -1283,45 +1437,20 @@ impl Session {
 
     /// Inserts a rendered formula at the end of `buffer`: inline math is
     /// lowered so its baseline lines up with the text, display math is
-    /// centred. A formula that could not be rendered is shown as its source
-    /// in code style, followed by a note saying why (`Math::failure_note`).
+    /// centred (a spinner while it is still being rendered, see
+    /// [`Session::graphic_texture`]). A formula that could not be rendered
+    /// is shown as its source in code style, followed by a note saying why
+    /// (`Math::failure_note`).
     fn insert_math(&self, buffer: &gtk4::TextBuffer, math: &Math) {
-        match &math.image {
-            Some(Ok(image)) => {
-                let start = buffer.end_iter().offset();
-                let texture = ScaledTexture::new(image);
-                buffer.insert_paintable(&mut buffer.end_iter(), &texture);
-                let range = (buffer.iter_at_offset(start), buffer.end_iter());
-                let rise = gtk4::TextTag::builder()
-                    .rise(layout::math_rise(image.depth, pango::SCALE))
-                    .build();
-                buffer.tag_table().add(&rise);
-                buffer.apply_tag(&rise, &range.0, &range.1);
-                if math.display {
-                    buffer.apply_tag_by_name(DISPLAY_MATH_TAG, &range.0, &range.1);
-                }
-                self.add_graphic(
-                    image,
-                    Slot {
-                        texture,
-                        rise: Some(rise),
-                        picture: None,
-                        offset: start,
-                        depth: Cell::new(image.depth),
-                        bytes: Cell::new(0),
-                        size: Cell::new(0),
-                        key: Cell::new(0),
-                        arrived: Cell::new(0),
-                        held: Cell::new(Held::Drawn),
-                    },
-                );
-            }
-            failed => {
+        let lines = if math.display {
+            BLOCK_PENDING_LINES
+        } else {
+            1.0
+        };
+        let (texture, image) = match self.graphic_texture(&math.image, lines) {
+            Ok(shown) => shown,
+            Err(reason) => {
                 self.add_slot(None);
-                let reason = match failed {
-                    Some(Err(reason)) => reason.as_str(),
-                    _ => "not rendered",
-                };
                 let style = if math.display {
                     Style::CodeBlock
                 } else {
@@ -1329,94 +1458,78 @@ impl Session {
                 };
                 insert_styled(buffer, &math.source(), &[style]);
                 insert_styled(buffer, &math.failure_note(reason), &[Style::Image]);
+                return;
             }
+        };
+        let depth = image.map_or(0.0, |image| image.depth);
+        let start = buffer.end_iter().offset();
+        buffer.insert_paintable(&mut buffer.end_iter(), &texture);
+        let range = (buffer.iter_at_offset(start), buffer.end_iter());
+        let rise = gtk4::TextTag::builder()
+            .rise(layout::math_rise(depth, pango::SCALE))
+            .build();
+        buffer.tag_table().add(&rise);
+        buffer.apply_tag(&rise, &range.0, &range.1);
+        if math.display {
+            buffer.apply_tag_by_name(DISPLAY_MATH_TAG, &range.0, &range.1);
         }
+        self.place_graphic(image, Slot::new(texture, Some(rise), None, start, depth));
     }
 
     /// Inserts an image at the end of `buffer`. A local image that loaded is
     /// shown as a picture (standalone, scaled to the view width, in a box so
-    /// it can be highlighted) or as an inline paintable; anything else - a
-    /// network destination, an unsupported scheme, a missing or broken file -
-    /// is shown as a placeholder saying why. Images that are not local files
-    /// are not rendered by the worker pool, so they add no slot. A picture
-    /// whose image is part of a link is clickable, and every picture's alt
-    /// text is searchable.
+    /// it can be highlighted) or as an inline paintable, with a spinner in
+    /// its place while it is still being loaded (see
+    /// [`Session::graphic_texture`]); anything else - a network destination,
+    /// an unsupported scheme, a missing or broken file - is shown as a
+    /// placeholder saying why. Images that are not local files are not
+    /// rendered by the worker pool, so they add no slot. A picture whose
+    /// image is part of a link is clickable, and every picture's alt text is
+    /// searchable.
     fn insert_image(&self, buffer: &gtk4::TextBuffer, image: &ImageRef, standalone: bool) {
         if !matches!(image.state, ImageState::Local(_)) {
             self.insert_image_placeholder(buffer, image, image.failure_reason());
             return;
         }
-        match &image.image {
-            Some(Ok(rendered)) => {
-                let texture = ScaledTexture::new(rendered);
-                if standalone {
-                    let picture = gtk4::Picture::for_paintable(&texture);
-                    picture.set_can_shrink(true);
-                    picture.set_content_fit(gtk4::ContentFit::Contain);
-                    let card = gtk4::Box::builder()
-                        .css_classes(["md-image"])
-                        .halign(gtk4::Align::Start)
-                        .build();
-                    card.append(&picture);
-                    let offset = buffer.end_iter().offset();
-                    let anchor = buffer.create_child_anchor(&mut buffer.end_iter());
-                    self.view.add_child_at_anchor(&card, &anchor);
-                    self.add_image_entry(&image.alt, offset, SearchTarget::Image(card.clone()));
-                    if let Some(dest) = &image.link {
-                        self.make_picture_clickable(&card, dest);
-                    }
-                    let mut pictures = self.resizable.pictures.borrow_mut();
-                    let index = pictures.len();
-                    self.add_graphic(
-                        rendered,
-                        Slot {
-                            texture,
-                            rise: None,
-                            picture: Some(index),
-                            offset,
-                            depth: Cell::new(0.0),
-                            bytes: Cell::new(0),
-                            size: Cell::new(0),
-                            key: Cell::new(0),
-                            arrived: Cell::new(0),
-                            held: Cell::new(Held::Drawn),
-                        },
-                    );
-                    pictures.push((picture, rendered.logical_width(), rendered.logical_height()));
-                } else {
-                    let start = buffer.end_iter().offset();
-                    buffer.insert_paintable(&mut buffer.end_iter(), &texture);
-                    // The picture is a single U+FFFC character in the buffer;
-                    // a link over it makes the text view open it on click.
-                    if let Some(dest) = &image.link {
-                        self.links.borrow_mut().push(
-                            start as usize,
-                            start as usize + 1,
-                            dest.clone(),
-                        );
-                    }
-                    self.add_image_entry(&image.alt, start, SearchTarget::Unhighlighted);
-                    self.add_graphic(
-                        rendered,
-                        Slot {
-                            texture,
-                            rise: None,
-                            picture: None,
-                            offset: start,
-                            depth: Cell::new(0.0),
-                            bytes: Cell::new(0),
-                            size: Cell::new(0),
-                            key: Cell::new(0),
-                            arrived: Cell::new(0),
-                            held: Cell::new(Held::Drawn),
-                        },
-                    );
-                }
+        let lines = if standalone { BLOCK_PENDING_LINES } else { 1.0 };
+        let Ok((texture, rendered)) = self.graphic_texture(&image.image, lines) else {
+            self.add_slot(None);
+            self.insert_image_placeholder(buffer, image, image.failure_reason());
+            return;
+        };
+        if standalone {
+            let picture = gtk4::Picture::for_paintable(&texture);
+            picture.set_can_shrink(true);
+            picture.set_content_fit(gtk4::ContentFit::Contain);
+            let card = gtk4::Box::builder()
+                .css_classes(["md-image"])
+                .halign(gtk4::Align::Start)
+                .build();
+            card.append(&picture);
+            let offset = buffer.end_iter().offset();
+            let anchor = buffer.create_child_anchor(&mut buffer.end_iter());
+            self.view.add_child_at_anchor(&card, &anchor);
+            self.add_image_entry(&image.alt, offset, SearchTarget::Image(card.clone()));
+            if let Some(dest) = &image.link {
+                self.make_picture_clickable(&card, dest);
             }
-            _ => {
-                self.add_slot(None);
-                self.insert_image_placeholder(buffer, image, image.failure_reason());
+            let (width, height) = texture.logical_size();
+            let mut pictures = self.resizable.pictures.borrow_mut();
+            let slot = Slot::new(texture, None, Some(pictures.len()), offset, 0.0);
+            self.place_graphic(rendered, slot);
+            pictures.push((picture, width, height));
+        } else {
+            let start = buffer.end_iter().offset();
+            buffer.insert_paintable(&mut buffer.end_iter(), &texture);
+            // The picture is a single U+FFFC character in the buffer; a link
+            // over it makes the text view open it on click.
+            if let Some(dest) = &image.link {
+                self.links
+                    .borrow_mut()
+                    .push(start as usize, start as usize + 1, dest.clone());
             }
+            self.add_image_entry(&image.alt, start, SearchTarget::Unhighlighted);
+            self.place_graphic(rendered, Slot::new(texture, None, None, start, 0.0));
         }
     }
 
@@ -1542,81 +1655,52 @@ impl Session {
             .build();
         for inline in cell {
             match inline {
-                Inline::Math(Math {
-                    image: Some(Ok(image)),
-                    ..
-                }) => {
-                    let texture = ScaledTexture::new(image);
-                    let picture = gtk4::Picture::for_paintable(&texture);
-                    picture.set_can_shrink(false);
-                    picture.set_valign(gtk4::Align::Center);
-                    row.append(&picture);
-                    self.add_graphic(
-                        image,
-                        Slot {
-                            texture,
-                            rise: None,
-                            picture: None,
-                            offset,
-                            depth: Cell::new(image.depth),
-                            bytes: Cell::new(0),
-                            size: Cell::new(0),
-                            key: Cell::new(0),
-                            arrived: Cell::new(0),
-                            held: Cell::new(Held::Drawn),
-                        },
-                    );
-                }
-                // A formula that could not be rendered is a graphic (it has a
-                // job), so it needs a slot even though it shows its source.
-                Inline::Math(_) => {
-                    self.add_slot(None);
-                    row.append(&self.cell_label(inline, offset));
-                }
-                // A local image is a graphic: a picture if it loaded, a
-                // placeholder (with a slot) otherwise. A network or
-                // unsupported image is not rendered by the workers, so it gets
-                // no slot.
-                Inline::Image(image) => match (&image.state, &image.image) {
-                    (ImageState::Local(_), Some(Ok(rendered))) => {
-                        let texture = ScaledTexture::new(rendered);
+                // A formula is a graphic (it has a job), so it needs a slot
+                // even when it shows its source.
+                Inline::Math(math) => match self.graphic_texture(&math.image, 1.0) {
+                    Ok((texture, image)) => {
                         let picture = gtk4::Picture::for_paintable(&texture);
                         picture.set_can_shrink(false);
                         picture.set_valign(gtk4::Align::Center);
-                        let card = gtk4::Box::builder()
-                            .css_classes(["md-image"])
-                            .valign(gtk4::Align::Center)
-                            .build();
-                        card.append(&picture);
-                        row.append(&card);
-                        self.add_image_entry(&image.alt, offset, SearchTarget::Image(card.clone()));
-                        if let Some(dest) = &image.link {
-                            self.make_picture_clickable(&card, dest);
-                        }
-                        self.add_graphic(
-                            rendered,
-                            Slot {
-                                texture,
-                                rise: None,
-                                picture: None,
-                                offset,
-                                depth: Cell::new(0.0),
-                                bytes: Cell::new(0),
-                                size: Cell::new(0),
-                                key: Cell::new(0),
-                                arrived: Cell::new(0),
-                                held: Cell::new(Held::Drawn),
-                            },
-                        );
+                        row.append(&picture);
+                        let depth = image.map_or(0.0, |image| image.depth);
+                        self.place_graphic(image, Slot::new(texture, None, None, offset, depth));
                     }
-                    (ImageState::Local(_), _) => {
+                    Err(_) => {
                         self.add_slot(None);
                         row.append(&self.cell_label(inline, offset));
                     }
-                    _ => {
-                        row.append(&self.cell_label(inline, offset));
-                    }
                 },
+                // A local image is a graphic: a picture if it loaded (or a
+                // spinner while it loads), a placeholder (with a slot)
+                // otherwise. A network or unsupported image is not rendered
+                // by the workers, so it gets no slot.
+                Inline::Image(image) if matches!(image.state, ImageState::Local(_)) => {
+                    match self.graphic_texture(&image.image, 1.0) {
+                        Ok((texture, rendered)) => {
+                            let picture = gtk4::Picture::for_paintable(&texture);
+                            picture.set_can_shrink(false);
+                            picture.set_valign(gtk4::Align::Center);
+                            let card = gtk4::Box::builder()
+                                .css_classes(["md-image"])
+                                .valign(gtk4::Align::Center)
+                                .build();
+                            card.append(&picture);
+                            row.append(&card);
+                            let target = SearchTarget::Image(card.clone());
+                            self.add_image_entry(&image.alt, offset, target);
+                            if let Some(dest) = &image.link {
+                                self.make_picture_clickable(&card, dest);
+                            }
+                            let slot = Slot::new(texture, None, None, offset, 0.0);
+                            self.place_graphic(rendered, slot);
+                        }
+                        Err(_) => {
+                            self.add_slot(None);
+                            row.append(&self.cell_label(inline, offset));
+                        }
+                    }
+                }
                 _ => {
                     row.append(&self.cell_label(inline, offset));
                 }
@@ -1738,7 +1822,10 @@ impl Session {
             .filter_map(|(id, slot)| {
                 let slot = slot.as_ref()?;
                 match slot.held.get() {
-                    Held::Drawn => {}
+                    // A pending graphic's result from the cancelled run
+                    // will never arrive, so it is rendered again too.
+                    Held::Drawn | Held::Pending => {}
+                    Held::Failed => return None,
                     // Asked for again when near the view (and, if limited,
                     // once there is room).
                     Held::Requested(_) => {
@@ -1864,29 +1951,78 @@ impl Session {
     }
 
     /// Acts on a link `dest`: a same-document anchor scrolls to its heading,
-    /// everything else is handed to the window.
+    /// everything else is handed to the window. A local file is looked at
+    /// again first, in the background ([`file_facts_in_background`]), so the
+    /// decision uses the file as it is now and a stalled disk never freezes
+    /// the window; the link opens once that is done.
     fn click_link(&self, dest: &str) {
-        match self.link_action(dest) {
-            LinkAction::Anchor(fragment) => {
+        match links::resolve_link(&self.document, dest) {
+            Resolved::Anchor(fragment) => {
                 let this = self.weak_self.borrow().as_ref().and_then(Weak::upgrade);
                 if let Some(this) = this {
                     this.scroll_to_anchor(&fragment);
                 }
             }
-            other => (self.open_link.as_ref())(other),
+            Resolved::File(path) => {
+                let weak = self.weak_self.borrow().clone();
+                file_facts_in_background(path.clone(), move |facts| {
+                    let Some(session) = weak.as_ref().and_then(Weak::upgrade) else {
+                        return;
+                    };
+                    session
+                        .file_checks
+                        .borrow_mut()
+                        .insert(path.clone(), FileCheck::Done(facts.clone()));
+                    let action = links::link_action(Resolved::File(path), |_| facts);
+                    (session.open_link.as_ref())(action);
+                });
+            }
+            other => (self.open_link.as_ref())(links::link_action(other, |_| None)),
         }
     }
 
-    /// What clicking the link `dest` does, looking at the file it names
-    /// (see [`file_facts`]).
-    fn link_action(&self, dest: &str) -> LinkAction {
-        links::link_action(links::resolve_link(&self.document, dest), file_facts)
+    /// The tooltip of the link `dest` shown over `widget`: what a click
+    /// does, including why a link is refused or asks first. A local file is
+    /// looked at in the background the first time (the tooltip says it is
+    /// being checked meanwhile, and is shown again over `widget` once the
+    /// result is in); the result is kept for later tooltips.
+    fn link_tooltip(&self, dest: &str, widget: &gtk4::Widget) -> String {
+        let resolved = links::resolve_link(&self.document, dest);
+        let Resolved::File(path) = &resolved else {
+            return links::link_tooltip(dest, &links::link_action(resolved, |_| None));
+        };
+        let state = self.file_checks.borrow().get(path).cloned();
+        match state {
+            Some(FileCheck::Done(facts)) => {
+                links::link_tooltip(dest, &links::link_action(resolved, |_| facts))
+            }
+            Some(FileCheck::Checking) => links::checking_tooltip(path),
+            None => {
+                self.check_file(path.clone(), widget);
+                links::checking_tooltip(path)
+            }
+        }
     }
 
-    /// The tooltip of the link `dest`: what a click does, including why a
-    /// link is refused or asks first.
-    fn link_tooltip(&self, dest: &str) -> String {
-        links::link_tooltip(dest, &self.link_action(dest))
+    /// Looks at the local file `path` in the background for a link
+    /// tooltip, then asks `widget` to show its tooltip again.
+    fn check_file(&self, path: PathBuf, widget: &gtk4::Widget) {
+        self.file_checks
+            .borrow_mut()
+            .insert(path.clone(), FileCheck::Checking);
+        let weak = self.weak_self.borrow().clone();
+        let widget = widget.downgrade();
+        file_facts_in_background(path.clone(), move |facts| {
+            if let Some(session) = weak.as_ref().and_then(Weak::upgrade) {
+                session
+                    .file_checks
+                    .borrow_mut()
+                    .insert(path, FileCheck::Done(facts));
+            }
+            if let Some(widget) = widget.upgrade() {
+                widget.trigger_tooltip_query();
+            }
+        });
     }
 
     /// Scrolls to the heading named `fragment`; an empty fragment (`#`)
@@ -1965,7 +2101,7 @@ impl Session {
             };
             match label_link_at(label, &links, f64::from(x), f64::from(y)) {
                 Some(dest) if !dest.is_empty() => {
-                    tooltip.set_text(Some(&session.link_tooltip(&dest)));
+                    tooltip.set_text(Some(&session.link_tooltip(&dest, label.upcast_ref())));
                     true
                 }
                 _ => false,
@@ -1974,8 +2110,9 @@ impl Session {
     }
 
     /// Makes a whole image `card` open `dest` when clicked, with a pointer
-    /// cursor and the raw destination as a tooltip, like a link in text. The
-    /// image is the link's content, so the whole picture is the target.
+    /// cursor and a tooltip saying what a click does (worked out when
+    /// hovered, so it is current), like a link in text. The image is the
+    /// link's content, so the whole picture is the target.
     fn make_picture_clickable(&self, card: &gtk4::Box, dest: &str) {
         let weak = self
             .weak_self
@@ -1998,7 +2135,14 @@ impl Session {
         }
         card.add_controller(click);
         card.set_cursor_from_name(Some("pointer"));
-        card.set_tooltip_text(Some(&self.link_tooltip(&dest)));
+        card.set_has_tooltip(true);
+        card.connect_query_tooltip(move |card, _, _, _, tooltip| {
+            let Some(session) = weak.upgrade() else {
+                return false;
+            };
+            tooltip.set_text(Some(&session.link_tooltip(&dest, card.upcast_ref())));
+            true
+        });
     }
 
     /// Runs a search for `query` in `mode`, replacing the current one, and
@@ -2206,7 +2350,7 @@ impl Session {
                             entry.highlighted.set(false);
                         }
                     } else {
-                        label.set_attributes(Some(&label_attributes(runs, &ranges)));
+                        set_label_attributes(label, runs, &ranges);
                         entry.highlighted.set(true);
                     }
                 }
@@ -2336,11 +2480,17 @@ fn code_card(code: &CodeBlock) -> (gtk4::Box, gtk4::Label) {
         .hexpand(true)
         .build();
     header.append(&language);
+    let hidden = md_viewer::hidden::hidden_in_code(&code.text);
+    if !hidden.is_empty() {
+        header.append(&hidden_badge(&hidden));
+    }
     header.append(&copy_button(code.clipboard_text()));
 
+    // Shown with its hidden characters written out; the copy button copies
+    // the code as written.
     let text = gtk4::Label::builder()
-        .label(&code.text)
-        .css_classes(["monospace", "md-code-text"])
+        .label(md_viewer::hidden::code_display(&code.text))
+        .css_classes(["monospace", CODE_TEXT_CLASS])
         .selectable(true)
         .xalign(0.0)
         .halign(gtk4::Align::Start)
@@ -2363,6 +2513,23 @@ fn code_card(code: &CodeBlock) -> (gtk4::Box, gtk4::Label) {
     card.append(&scroller);
     (card, text)
 }
+
+/// The warning shown in a code card's header when its code contains
+/// invisible or reordering characters (`hidden`, see
+/// `md_viewer::hidden::hidden_in_code`): a label whose tooltip lists them.
+/// The copy button still copies the code exactly.
+fn hidden_badge(hidden: &[char]) -> gtk4::Label {
+    gtk4::Label::builder()
+        .label("⚠ hidden characters")
+        .css_classes(["caption", "warning", HIDDEN_BADGE_CLASS])
+        .tooltip_text(md_viewer::hidden::hidden_warning(hidden))
+        .margin_end(6)
+        .valign(gtk4::Align::Center)
+        .build()
+}
+
+/// The CSS class of a code card's hidden-characters warning.
+const HIDDEN_BADGE_CLASS: &str = "md-hidden-badge";
 
 /// A flat button that copies `text` to the clipboard, briefly showing a
 /// check mark afterwards.
@@ -3132,6 +3299,8 @@ impl DocWindow {
             pending_scroll: RefCell::new(None),
             open_link,
             weak_self: RefCell::new(None),
+            file_checks: RefCell::new(std::collections::HashMap::new()),
+            stalled: Cell::new(None),
         });
         session.weak_self.replace(Some(Rc::downgrade(&session)));
         {
@@ -3186,7 +3355,8 @@ impl DocWindow {
                     };
                     match session.dest_at(f64::from(x), f64::from(y)) {
                         Some(dest) if !dest.is_empty() => {
-                            tooltip.set_text(Some(&session.link_tooltip(&dest)));
+                            let view = session.view.upcast_ref();
+                            tooltip.set_text(Some(&session.link_tooltip(&dest, view)));
                             true
                         }
                         _ => false,
@@ -3258,12 +3428,18 @@ impl DocWindow {
 
     /// Opens a resolved link: web, mail and file destinations are handed to
     /// the desktop's default handler, a Markdown document opens in the
-    /// viewer (a new window, scrolled to its fragment if any).
+    /// viewer (a new window, scrolled to its fragment if any); a
+    /// potentially dangerous file or URL asks first.
     fn open_link(self: &Rc<Self>, action: LinkAction) {
         match action {
             LinkAction::Browse(uri) | LinkAction::Mail(uri) => launch_uri(&self.window, &uri),
             LinkAction::OpenFile(path) => launch_file(&self.window, &path),
-            LinkAction::AskFile(path, reason) => self.confirm_open(path, &reason),
+            LinkAction::AskFile(path, reason) => {
+                self.confirm_open(links::shown_path(&path), &reason, Launch::File(path));
+            }
+            LinkAction::AskUri(uri, reason) => {
+                self.confirm_open(links::shown_uri(&uri), &reason, Launch::Uri(uri));
+            }
             LinkAction::Markdown(path, fragment) => {
                 open_file_to(self, path, Origin::Chooser, fragment);
             }
@@ -3274,31 +3450,43 @@ impl DocWindow {
         }
     }
 
-    /// Asks before opening the potentially dangerous local file `path`,
-    /// saying why it is considered dangerous (`reason`); opens it only if
-    /// the user chooses "Open Anyway" (Cancel is the default).
-    fn confirm_open(&self, path: PathBuf, reason: &str) {
-        let dialog = confirm_dialog(&path, reason);
+    /// Asks before opening potentially dangerous content (`shown` is the
+    /// file or URL as shown to the user), saying why it is considered
+    /// dangerous (`reason`); opens `target` only if the user chooses "Open
+    /// Anyway" (Cancel is the default).
+    fn confirm_open(&self, shown: String, reason: &str, target: Launch) {
+        let dialog = confirm_dialog(&shown, reason);
         let window = self.window.clone();
         dialog.connect_response(None, move |_, response| {
             if response == OPEN_ANYWAY {
-                launch_file(&window, &path);
+                match &target {
+                    Launch::File(path) => launch_file(&window, path),
+                    Launch::Uri(uri) => launch_uri(&window, uri),
+                }
             }
         });
         dialog.present(Some(&self.window));
     }
 }
 
+/// What the confirmation dialog opens if the user chooses "Open Anyway".
+enum Launch {
+    /// A local file, in its default application.
+    File(PathBuf),
+    /// A web or mail URL, in the browser or mail client.
+    Uri(String),
+}
+
 /// The response id of the confirmation dialog's "Open Anyway" button.
 const OPEN_ANYWAY: &str = "open";
 
-/// The dialog asking before a potentially dangerous local file is opened:
-/// the reason, the path, Cancel as the default and "Open Anyway" styled as
-/// destructive.
-fn confirm_dialog(path: &Path, reason: &str) -> adw::AlertDialog {
+/// The dialog asking before potentially dangerous content (`shown`, a file
+/// or URL as shown to the user) is opened: the reason, what is opened,
+/// Cancel as the default and "Open Anyway" styled as destructive.
+fn confirm_dialog(shown: &str, reason: &str) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::new(
         Some("Open Dangerous Content?"),
-        Some(&confirm_body(path, reason)),
+        Some(&confirm_body(shown, reason)),
     );
     dialog.add_responses(&[("cancel", "_Cancel"), (OPEN_ANYWAY, "_Open Anyway")]);
     dialog.set_response_appearance(OPEN_ANYWAY, adw::ResponseAppearance::Destructive);
@@ -3307,15 +3495,14 @@ fn confirm_dialog(path: &Path, reason: &str) -> adw::AlertDialog {
     dialog
 }
 
-/// The text of the confirmation dialog: why the file is considered
-/// dangerous (`reason`, as `links::local_file_risk` words it), what opening
-/// it means, and its path.
-fn confirm_body(path: &Path, reason: &str) -> String {
+/// The text of the confirmation dialog: why the content is considered
+/// dangerous (`reason`, as `links` words it), what opening it means, and
+/// what is opened (`shown`, with hidden characters already written out).
+fn confirm_body(shown: &str, reason: &str) -> String {
     format!(
         "This link opens potentially dangerous content: {reason}.\n\n\
          It will be opened by another application, outside MD Viewer. Only \
-         continue if you trust this document and where it came from.\n\n{}",
-        path.display()
+         continue if you trust this document and where it came from.\n\n{shown}"
     )
 }
 
@@ -3330,7 +3517,7 @@ fn launch_file(window: &adw::ApplicationWindow, path: &Path) {
 /// safe to open (see `links::local_file_risk`); `None` if it does not
 /// exist. The content types come from GIO, from the name and from the
 /// first bytes (read without blocking, regular files only).
-fn file_facts(path: &Path) -> Option<links::FileFacts> {
+fn file_facts(path: &Path) -> Option<FileFacts> {
     use std::os::unix::fs::PermissionsExt;
     let metadata = std::fs::metadata(path).ok()?;
     let regular = metadata.is_file();
@@ -3352,13 +3539,36 @@ fn file_facts(path: &Path) -> Option<links::FileFacts> {
         content_type != "text/plain" && gio::content_type_can_be_executable(content_type)
     };
     let can_be_executable = executable(&name_type) || data_type.as_deref().is_some_and(executable);
-    Some(links::FileFacts {
+    Some(FileFacts {
         regular,
         executable_bit: metadata.permissions().mode() & 0o111 != 0,
         name_type: name_type.to_string(),
         data_type,
         can_be_executable,
     })
+}
+
+/// Looks at the local file `path` ([`file_facts`]) on a thread of its own
+/// and calls `done` with the result on the main thread. A file on a slow or
+/// stalled mount can take any time to answer; the window stays responsive
+/// meanwhile, and a check that never returns only keeps its own thread.
+fn file_facts_in_background(path: PathBuf, done: impl FnOnce(Option<FileFacts>) + 'static) {
+    let done = glib::thread_guard::ThreadGuard::new(done);
+    let context = glib::MainContext::default();
+    std::thread::spawn(move || {
+        let facts = file_facts(&path);
+        context.invoke(move || (done.into_inner())(facts));
+    });
+}
+
+/// What a link tooltip knows about a local file (see
+/// [`Session::link_tooltip`]).
+#[derive(Debug, Clone)]
+enum FileCheck {
+    /// Being looked at in the background.
+    Checking,
+    /// Looked at: what was found (`None` if it does not exist).
+    Done(Option<FileFacts>),
 }
 
 /// Hands `uri` to the desktop's default handler (a browser, mail client or
@@ -3627,12 +3837,26 @@ fn label_attributes(
 /// Applies the base styling of a label (its `runs`, with no highlights),
 /// clearing any search highlights.
 fn set_base_attributes(label: &gtk4::Label, runs: &[StyledRun]) {
-    if runs.is_empty() {
+    set_label_attributes(label, runs, &[]);
+}
+
+/// Styles `label` with its `runs` and the search `highlights`
+/// ([`label_attributes`]); a label with nothing to style gets no attribute
+/// list at all.
+fn set_label_attributes(
+    label: &gtk4::Label,
+    runs: &[StyledRun],
+    highlights: &[(std::ops::Range<usize>, bool)],
+) {
+    if runs.is_empty() && highlights.is_empty() {
         label.set_attributes(None);
     } else {
-        label.set_attributes(Some(&label_attributes(runs, &[])));
+        label.set_attributes(Some(&label_attributes(runs, highlights)));
     }
 }
+
+/// The CSS class of a code card's text label.
+const CODE_TEXT_CLASS: &str = "md-code-text";
 
 /// Inserts `attribute` into `list`, covering `range` (in bytes).
 fn insert_attribute(
@@ -3880,6 +4104,45 @@ impl ScaledTexture {
         let paintable: Self = glib::Object::new();
         paintable.store(image);
         paintable
+    }
+
+    /// A paintable of `width` x `height` logical pixels showing a spinner
+    /// (animated while `widget` is mapped) until
+    /// [`ScaledTexture::set_image`] gives it pixels: the stand-in for a
+    /// graphic still being rendered when its block goes on the page.
+    fn pending(width: f64, height: f64, widget: &gtk4::Widget) -> Self {
+        use gtk4::subclass::prelude::ObjectSubclassIsExt;
+        let paintable: Self = glib::Object::new();
+        paintable.imp().width.set(width);
+        paintable.imp().height.set(height);
+        paintable.show_spinner(widget);
+        paintable
+    }
+
+    /// The logical size, in pixels.
+    fn logical_size(&self) -> (f32, f32) {
+        use gtk4::subclass::prelude::ObjectSubclassIsExt;
+        let imp = self.imp();
+        (imp.width.get() as f32, imp.height.get() as f32)
+    }
+
+    /// Shows `text` instead of the picture, resized to fit it (as wide as
+    /// the text, at most `max_width`, wrapped below that): for a graphic
+    /// that was still being rendered when its block went on the page and
+    /// then failed, so its spinner's size is no use for the message.
+    fn show_failure(&self, widget: &gtk4::Widget, text: &str, max_width: f64) {
+        use gtk4::subclass::prelude::ObjectSubclassIsExt;
+        let layout = widget.create_pango_layout(Some(text));
+        let (natural, _) = layout.pixel_size();
+        let width = f64::from(natural).min(max_width.max(1.0)).ceil();
+        layout.set_width((width * f64::from(pango::SCALE)) as i32);
+        layout.set_wrap(pango::WrapMode::WordChar);
+        let (_, height) = layout.pixel_size();
+        let imp = self.imp();
+        imp.width.set(width);
+        imp.height.set(f64::from(height));
+        self.show_message(widget, text);
+        self.invalidate_size();
     }
 
     /// Stores `image` as the texture and its logical size.
@@ -4350,14 +4613,15 @@ mod tests {
         assert!(made.success());
         assert!(risk(&fifo).unwrap().contains("not a regular file"));
 
-        let body = confirm_body(Path::new("/d/run.sh"), "it is a program or script");
+        let body = confirm_body("/d/run.sh", "it is a program or script");
         assert!(body.starts_with(
             "This link opens potentially dangerous content: it is a program or script."
         ));
         assert!(body.ends_with("/d/run.sh"));
 
-        // Clicking a dangerous file asks; a missing one or a refused link
-        // does nothing; tooltips tell them apart.
+        // Clicking a dangerous file asks (once the file has been looked at
+        // in the background); a missing one or a refused link does nothing;
+        // tooltips tell them apart.
         let document = write("doc.md", b"[run](run.sh)\n");
         let window = DocWindow::new(app);
         let session = window.show_document(&document, md_viewer::render("[run](run.sh)\n"));
@@ -4365,32 +4629,257 @@ mod tests {
         assert!(window.window.visible_dialog().is_none());
         session.click_link("missing.zip");
         session.click_link("ftp://example.com/x");
+        pump(|| false, Duration::from_millis(200));
         assert!(window.window.visible_dialog().is_none());
         session.click_link("run.sh");
-        let dialog = window
-            .window
-            .visible_dialog()
-            .expect("the confirmation dialog");
-        let dialog = dialog
-            .downcast::<adw::AlertDialog>()
-            .expect("an alert dialog");
-        assert_eq!(dialog.heading().as_deref(), Some("Open Dangerous Content?"));
+        let dialog = confirmation(&window);
         assert!(dialog.body().contains("could run code"));
         assert_eq!(dialog.default_response().as_deref(), Some("cancel"));
         assert_eq!(dialog.close_response(), "cancel");
         dialog.close();
+        let view = session.view.clone().upcast::<gtk4::Widget>();
         assert!(session
-            .link_tooltip("run.sh")
+            .link_tooltip("run.sh", &view)
             .starts_with("⚠ Potentially dangerous: "));
         assert!(session
-            .link_tooltip("pic.png")
-            .starts_with("Open with the default application: "));
-        assert!(session
-            .link_tooltip("missing.zip")
-            .starts_with("File not found: "));
-        assert!(session
-            .link_tooltip("ftp://example.com/x")
-            .starts_with("Not opened: "));
+            .link_tooltip("pic.png", &view)
+            .starts_with("Checking the file…"));
+        let tooltip = |dest: &str| {
+            let mut tooltip = session.link_tooltip(dest, &view);
+            pump(
+                || {
+                    tooltip = session.link_tooltip(dest, &view);
+                    !tooltip.starts_with("Checking")
+                },
+                Duration::from_secs(10),
+            );
+            tooltip
+        };
+        assert!(tooltip("pic.png").starts_with("Open with the default application: "));
+        assert!(tooltip("missing.zip").starts_with("File not found: "));
+        assert!(tooltip("ftp://example.com/x").starts_with("Not opened: "));
+        // Web and mail links that ask first: a user name hiding the host,
+        // the local network, a mail client asked to attach a file. Their
+        // dialogs show what is opened with hidden characters written out.
+        for (dest, reason) in [
+            (
+                "https://bank.example%2F@evil.example/",
+                "it opens evil.example",
+            ),
+            (
+                "http://192.168.1.1/reset",
+                "on your computer or local network",
+            ),
+            (
+                "mailto:a@b.example?attach=%2Fhome%2Fu%2F.ssh%2Fid_rsa",
+                "attach the file /home/u/.ssh/id_rsa",
+            ),
+        ] {
+            assert!(
+                tooltip(dest).starts_with("⚠ Potentially dangerous: "),
+                "{dest}"
+            );
+            session.click_link(dest);
+            let dialog = confirmation(&window);
+            assert!(dialog.body().contains(reason), "{}", dialog.body());
+            assert_eq!(dialog.default_response().as_deref(), Some("cancel"));
+            dialog.close();
+            pump(
+                || window.window.visible_dialog().is_none(),
+                Duration::from_secs(5),
+            );
+        }
+        session.click_link("mailto:a@b.example?body=%E2%80%AE&attach=x");
+        let dialog = confirmation(&window);
+        assert!(
+            dialog.body().ends_with("body=<U+202E>&attach=x"),
+            "{}",
+            dialog.body()
+        );
+        dialog.close();
+        window.window.close();
+        hidden_code_checks(app);
+        stalled_block_checks(app);
+    }
+
+    /// Runs the main loop until `done` returns true, for at most `limit`
+    /// (then returns anyway; callers assert what they need).
+    fn pump(mut done: impl FnMut() -> bool, limit: Duration) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + limit;
+        while !done() && std::time::Instant::now() < deadline {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for the confirmation dialog of `window` to show (a click on a
+    /// local file opens it once the file has been looked at in the
+    /// background) and returns it.
+    fn confirmation(window: &DocWindow) -> adw::AlertDialog {
+        pump(
+            || window.window.visible_dialog().is_some(),
+            Duration::from_secs(10),
+        );
+        let dialog = window
+            .window
+            .visible_dialog()
+            .expect("the confirmation dialog")
+            .downcast::<adw::AlertDialog>()
+            .expect("an alert dialog");
+        assert_eq!(dialog.heading().as_deref(), Some("Open Dangerous Content?"));
+        dialog
+    }
+
+    /// Checks of code with hidden characters on a real window (part of
+    /// [`gtk_helpers`]): a code card whose code holds a right-to-left
+    /// override and an escape shows a warning listing them and the
+    /// characters written out (a clean one shows neither), the written-out
+    /// form is what is searched, a linked inline picture is a link over its
+    /// character, and a missing image in a table cell says why.
+    fn hidden_code_checks(app: &adw::Application) {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 200, 255]))
+            .save(dir.path().join("dot.png"))
+            .expect("write picture");
+        let markdown = "```sh\necho safe\u{202e}\u{1b}[8m; rm -rf ~\n```\n\n```\nclean\n```\n\n\
+                        See [![dot](dot.png)](other.md) here.\n\n| a |\n|---|\n| ![gone](gone.png) |\n";
+        let document = dir.path().join("code.md");
+        let mut blocks = md_viewer::render(markdown);
+        md_viewer::resolve_images(&mut blocks, &document);
+        let window = DocWindow::new(app);
+        let session = window.show_document(&document, blocks);
+        session.start(RasterSettings::default());
+        settle(&session);
+        // The linked inline picture is a link over its buffer character;
+        // the missing image in the table cell says why in its place.
+        let chars = session.view.buffer().char_count() as usize;
+        let linked: Vec<usize> = (0..chars)
+            .filter(|offset| session.links.borrow().dest_at(*offset) == Some("other.md"))
+            .collect();
+        assert_eq!(linked.len(), 1, "one picture character: {linked:?}");
+        let cells: Vec<String> = descendants(session.view.upcast_ref())
+            .iter()
+            .filter_map(|widget| widget.clone().downcast::<gtk4::Label>().ok())
+            .map(|label| label.text().to_string())
+            .collect();
+        assert!(
+            cells.iter().any(|text| text.starts_with("[image: gone — ")),
+            "{cells:?}"
+        );
+        let widgets = descendants(session.view.upcast_ref());
+        let badges: Vec<&gtk4::Widget> = widgets
+            .iter()
+            .filter(|widget| widget.has_css_class(HIDDEN_BADGE_CLASS))
+            .collect();
+        assert_eq!(badges.len(), 1, "only the code with hidden characters");
+        let tooltip = badges[0].tooltip_text().unwrap_or_default();
+        assert!(
+            tooltip.contains("U+202E right-to-left override"),
+            "{tooltip}"
+        );
+        assert!(tooltip.contains("U+001B escape"), "{tooltip}");
+        let labels: Vec<String> = widgets
+            .iter()
+            .filter(|widget| widget.has_css_class(CODE_TEXT_CLASS))
+            .filter_map(|widget| widget.clone().downcast::<gtk4::Label>().ok())
+            .map(|label| label.text().to_string())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "echo safe<U+202E><U+001B>[8m; rm -rf ~".to_string(),
+                "clean".to_string()
+            ]
+        );
+        // The written-out form is what the find bar searches in a card.
+        assert_eq!(session.search("U+202E", SearchMode::default()).total, 1);
+        window.window.close();
+    }
+
+    /// Checks of a block whose graphics are slow (part of [`gtk_helpers`]),
+    /// driven by hand rather than by workers so nothing has to be slow: a
+    /// block that waited long enough goes on the page with spinners for
+    /// its missing graphics, and the blocks after it follow; a graphic
+    /// arriving late fills its spinner in, and one failing late says why in
+    /// its place; a zoom renders a pending graphic again, but not a failed
+    /// one.
+    fn stalled_block_checks(app: &adw::Application) {
+        let markdown = "A $a$ and $$b$$\n\n```\ncode\n```\n\nThen $c$\n";
+        let window = DocWindow::new(app);
+        let session = window.show_document(Path::new("/doc/slow.md"), md_viewer::render(markdown));
+        // Every graphic counts as handed out, and none arrives by itself.
+        session.frontier.set(session.jobs.len());
+        session.outstanding.set(session.jobs.len());
+        let generation = session.generation.get();
+        let long_ago = || std::time::Instant::now() - Duration::from_secs(5);
+        session.poll();
+        assert_eq!(session.progress.borrow().shown(), 0, "waits at first");
+        assert!(session.stalled.get().is_some());
+        session.stalled.set(Some((0, long_ago())));
+        session.poll();
+        // The text went on the page without its formulas, then the code.
+        assert_eq!(session.progress.borrow().shown(), 2);
+        let held = |id: usize| {
+            session.slots.borrow()[id]
+                .as_ref()
+                .map(|slot| slot.held.get())
+        };
+        assert_eq!(held(0), Some(Held::Pending));
+        assert_eq!(held(1), Some(Held::Pending));
+        assert!(session.slots.borrow()[0]
+            .as_ref()
+            .unwrap()
+            .texture
+            .shows_spinner());
+        let image = graphics::render_math("a", false, &RasterSettings::default()).unwrap();
+        let send = |id: usize, rendered: Rendered| {
+            session
+                .sender
+                .lock()
+                .unwrap()
+                .send((generation, id, rendered))
+                .unwrap();
+        };
+        send(0, Ok(image.clone()));
+        send(1, Err("boom".to_string()));
+        session.poll();
+        assert_eq!(held(0), Some(Held::Drawn));
+        // A drawn graphic failing to render again (at another zoom) keeps
+        // what it shows.
+        send(0, Err("later".to_string()));
+        session.poll();
+        assert_eq!(held(0), Some(Held::Drawn));
+        assert!(!session.slots.borrow()[0]
+            .as_ref()
+            .unwrap()
+            .texture
+            .shows_spinner());
+        assert_eq!(held(1), Some(Held::Failed));
+        let message = session.slots.borrow()[1]
+            .as_ref()
+            .unwrap()
+            .texture
+            .message();
+        assert_eq!(message.as_deref(), Some("⚠ could not be rendered: boom"));
+        // The last block waits too, then goes on the page.
+        session.stalled.set(Some((2, long_ago())));
+        session.poll();
+        assert!(session.progress.borrow().all_shown());
+        assert_eq!(held(2), Some(Held::Pending));
+        // A zoom re-renders the pending formula (and the drawn one), not the
+        // failed one; it then arrives through the real workers.
+        window.change_zoom(Zoom::zoom_in);
+        session
+            .rezoom
+            .take()
+            .expect("a re-render is waiting")
+            .remove();
+        session.rerender();
+        settle(&session);
+        assert_eq!(held(0), Some(Held::Drawn));
+        assert_eq!(held(1), Some(Held::Failed));
+        assert_eq!(held(2), Some(Held::Drawn));
         window.window.close();
     }
 
@@ -5203,9 +5692,10 @@ mod tests {
             .filter(|widget| widget.has_css_class("md-image"))
             .collect();
         assert_eq!(cards.len(), 2, "a standalone and a cell picture");
-        let tooltip = session.link_tooltip("other.md");
         for card in cards {
-            assert_eq!(card.tooltip_text().as_deref(), Some(tooltip.as_str()));
+            assert!(card.has_tooltip());
+            let tooltip = session.link_tooltip("other.md", card);
+            assert!(tooltip.starts_with("Open in MD Viewer: "), "{tooltip}");
             let cursor = card.cursor().and_then(|cursor| cursor.name());
             assert_eq!(cursor.as_deref(), Some("pointer"));
             controller::<gtk4::GestureClick>(card)

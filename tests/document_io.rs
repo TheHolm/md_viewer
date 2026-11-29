@@ -211,6 +211,23 @@ fn window_title_without_file_name() {
     assert_eq!(window_title(Path::new("")), "MD Viewer");
 }
 
+/// Hidden characters in a file name (a right-to-left override, a newline)
+/// are written out in the window title and in the error message, so a
+/// crafted name cannot disguise itself.
+#[test]
+fn titles_and_errors_write_out_hidden_characters() {
+    let path = Path::new("/d/report\u{202e}dm.exe\nmore");
+    assert_eq!(
+        window_title(path),
+        "report<U+202E>dm.exe<U+000A>more — MD Viewer"
+    );
+    let error = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+    assert_eq!(
+        error_message(path, &error),
+        "Cannot open /d/report<U+202E>dm.exe<U+000A>more: gone"
+    );
+}
+
 /// A failure to open the command line's file ends the program; one picked
 /// in the file chooser is shown in a dialog instead.
 #[test]
