@@ -1455,3 +1455,137 @@ fn colour_constants_are_hex() {
         );
     }
 }
+
+/// The text and styles of a rendered text block, for the size-cap tests.
+fn text_spans(block: &Block) -> Vec<(String, Vec<Style>)> {
+    match block {
+        Block::Text(inlines) => inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Text(span) => Some((span.text.clone(), span.styles.clone())),
+                _ => None,
+            })
+            .collect(),
+        other => panic!("a text block: {other:?}"),
+    }
+}
+
+/// A table with more than `MAX_TABLE_CELLS` cells is shown as text, one
+/// line per row, with a note; it merges with the text around it, and a
+/// smaller table stays a grid.
+#[test]
+fn oversized_table_becomes_text() {
+    use md_viewer::MAX_TABLE_CELLS;
+    let rows = MAX_TABLE_CELLS / 2;
+    let mut source = String::from("before\n\n| a | b |\n|---|---|\n");
+    for i in 0..rows {
+        source += &format!("| x{i} | $y$ |\n");
+    }
+    source += "\nafter\n";
+    let blocks = render(&source);
+    assert_eq!(blocks.len(), 1, "one merged text block");
+    let spans = text_spans(&blocks[0]);
+    let table = spans
+        .iter()
+        .find(|(_, styles)| styles == &vec![Style::CodeBlock])
+        .expect("the table as code text");
+    assert!(
+        table.0.starts_with("a | b\nx0 | $y$\n"),
+        "{}",
+        &table.0[..40]
+    );
+    assert!(table.0.ends_with(&format!("x{} | $y$", rows - 1)));
+    let all: String = spans.iter().map(|(text, _)| text.as_str()).collect();
+    assert!(all.starts_with("before\n\n"));
+    assert!(all.contains(&format!(
+        "⚠ table too large to lay out ({} cells, limit {MAX_TABLE_CELLS})",
+        (rows + 1) * 2
+    )));
+    assert!(all.ends_with("after"));
+    let small = render("| a |\n|---|\n| b |\n");
+    assert!(matches!(small[0], Block::Table(_)));
+}
+
+/// Tables under the per-table limit stay grids until the document has
+/// shown `MAX_DOCUMENT_CELLS` cells; later ones are text.
+#[test]
+fn too_many_table_cells_in_a_document() {
+    use md_viewer::{MAX_DOCUMENT_CELLS, MAX_TABLE_CELLS};
+    let mut table = String::from("| a |\n|---|\n");
+    for _ in 0..MAX_TABLE_CELLS - 1 {
+        table += "| b |\n";
+    }
+    let tables = MAX_DOCUMENT_CELLS / MAX_TABLE_CELLS + 1;
+    let source = vec![table; tables].join("\npara\n\n");
+    let blocks = render(&source);
+    let grids = blocks
+        .iter()
+        .filter(|block| matches!(block, Block::Table(_)))
+        .count();
+    assert_eq!(grids, tables - 1);
+    let last = text_spans(blocks.last().unwrap());
+    assert!(last
+        .iter()
+        .any(|(text, _)| text.contains("too many table cells in this document")));
+}
+
+/// Code larger than `MAX_CODE_CARD_BYTES` is shown as text with its hidden
+/// characters written out and a note; smaller code stays a card.
+#[test]
+fn oversized_code_becomes_text() {
+    use md_viewer::MAX_CODE_CARD_BYTES;
+    let line = "x\u{202e}".to_string() + &"y".repeat(98) + "\n";
+    let code = line.repeat(MAX_CODE_CARD_BYTES / line.len() + 1);
+    let blocks = render(&format!("```\n{code}```\n"));
+    assert_eq!(blocks.len(), 1);
+    let spans = text_spans(&blocks[0]);
+    assert!(spans[0].0.starts_with("x<U+202E>yyy"));
+    assert_eq!(spans[0].1, vec![Style::CodeBlock]);
+    assert!(spans[1].0.starts_with("\n⚠ code too large for a card ("));
+    assert!(spans[1].0.ends_with("limit 1 MiB); no copy button"));
+    assert!(matches!(render("```\nok\n```\n")[0], Block::Code(_)));
+}
+
+/// After `MAX_CODE_CARDS` code cards, further code blocks are text.
+#[test]
+fn too_many_code_cards_in_a_document() {
+    use md_viewer::MAX_CODE_CARDS;
+    let source = "```\nc\n```\n\n".repeat(MAX_CODE_CARDS + 2);
+    let blocks = render(&source);
+    let cards = blocks
+        .iter()
+        .filter(|block| matches!(block, Block::Code(_)))
+        .count();
+    assert_eq!(cards, MAX_CODE_CARDS);
+    let all: String = text_spans(blocks.last().unwrap())
+        .iter()
+        .map(|(text, _)| text.clone())
+        .collect();
+    assert_eq!(
+        all.matches("too many code blocks in this document").count(),
+        2
+    );
+}
+
+/// A table shown as text merges with the text block after it, formulas and
+/// images included, so they still render.
+#[test]
+fn oversized_table_merges_with_following_math() {
+    use md_viewer::MAX_TABLE_CELLS;
+    let mut source = String::from("| a |\n|---|\n");
+    for _ in 0..MAX_TABLE_CELLS {
+        source += "| b |\n";
+    }
+    source += "\nThen $x^2$ and ![p](p.png).\n";
+    let blocks = render(&source);
+    assert_eq!(blocks.len(), 1);
+    let Block::Text(inlines) = &blocks[0] else {
+        panic!("a text block");
+    };
+    assert!(inlines
+        .iter()
+        .any(|inline| matches!(inline, Inline::Math(_))));
+    assert!(inlines
+        .iter()
+        .any(|inline| matches!(inline, Inline::Image(_))));
+}

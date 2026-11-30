@@ -20,9 +20,55 @@ Background on the rendering crates is in `NOTES.md`.
   the old colour.
 - Table cells containing math or images do not wrap (they are a row of labels
   and pictures, not one wrapping label).
-- A slow graphic holds back everything after it while a document loads
-  (blocks are appended strictly in order, so nothing on the page moves);
-  scrolling to the end of a loading document stops at what is there so far.
+- A graphic still missing after one second (`progressive::STALL_MS`) goes
+  on the page as a spinner of a guessed size (one or two text lines
+  square), so the page below it moves when the graphic arrives; until then
+  a block waits up to a second for its graphics, holding back the blocks
+  after it. Scrolling to the end of a loading document stops at what is
+  there so far.
+- A read that never returns (a file on a stalled mount) keeps its worker
+  thread, or the thread checking a linked file, for as long as it hangs:
+  it cannot be interrupted. Each rendering run starts at most
+  `MAX_EXTRA_WORKERS` (16) workers in place of stuck ones, but every zoom
+  or rescale starts a new run, and a stuck graphic's spinner stays until the
+  read returns or the window closes. On Linux, a thread waiting for a FUSE
+  file system keeps the process alive after its windows close (it shows
+  as a zombie) until the file system answers or is unmounted: the kernel
+  waits for the file system's answer to a request it has already sent.
+
+### Left from the security reviews
+
+- Rendering a formula or an SVG has no time limit (diagram layout has
+  `graphics::DIAGRAM_DEADLINE`), and a cancelled job keeps running until it
+  finishes: zooming repeatedly over a slow graphic piles up busy worker
+  threads until they finish. Each graphic's size is limited, which bounds
+  most of the work, but SVG filters (a large blur) can still take seconds.
+- Hidden characters are only written out in code, names and destinations:
+  a bidirectional control in ordinary text (a paragraph, a link's text, a
+  table cell) still reorders what is shown. (Accepted: it changes how text
+  looks, not what a click does; link text that names a site is checked
+  against where the link goes.)
+- The release pipeline's container images are referred to by tag, not by
+  digest, and the FreeBSD package catalogue (`packagesite.pkg`) is trusted
+  as fetched over HTTPS, without checking its signature; each package is
+  checked against the catalogue's checksum.
+- `SHA256SUMS` is not signed, so it only catches corrupted downloads, not
+  a tampered release.
+- tiny-skia 0.12 panics on some paths with extreme coordinates
+  (`assertion failed: edges[curr_idx].last_y >= curr_y` in `scan/path.rs`,
+  an `unwrap` on `None` in `alpha_runs.rs`), found by fuzzing the SVG
+  rasterizer. The panic is caught around each renderer, so such a graphic
+  shows "renderer failed"; it is an upstream bug. (Arcs large enough to
+  cause it are refused before parsing, see `MAX_ARC_SEGMENTS`; other huge
+  coordinates still reach it.)
+- Two font crates resvg depends on are marked unmaintained by RustSec
+  (`rustybuzz`, RUSTSEC-2026-0206; `ttf-parser`, RUSTSEC-2026-0192), with no
+  maintained release to move to yet; `cargo audit bin` reports them as
+  warnings and `deny.toml` does not fail a release on them. They parse font
+  files from the system, not from documents.
+- Text on the page has no size limit of its own beyond the document's
+  (64 MiB): a document of that much plain text is slow to lay out.
+
 - After a zoom, re-rendered pictures can differ from the stretched ones by
   a pixel or so (rounding), so the page may shift very slightly while the
   sharp pictures arrive; the line at the top of the window is held in
@@ -90,10 +136,21 @@ Background on the rendering crates is in `NOTES.md`.
 
 ## Testing gaps
 
-- The link confirmation dialog's "Open Anyway" (which hands the file to
-  its default application) is not exercised by the tests, to launch
-  nothing; the tests check that a dangerous file shows the dialog with
-  Cancel as the default, and that nothing else is launched.
+- Tooltips computed on hover (`query-tooltip` on the text view, table-cell
+  labels and linked pictures) cannot be triggered by the tests (a
+  `GtkTooltip` cannot be created outside GTK's own tooltip handling); the
+  tests call `Session::link_tooltip` directly, including the background
+  file check and its result, and the hover is checked by hand.
+- A real stalled mount (a FUSE file whose read hangs) is only tested by
+  hand; the GUI unit tests drive a stalled block by hand (forcing it,
+  delivering a late result and a late failure) and `Pool::rescue` is
+  unit-tested with a job that blocks.
+
+- The link confirmation dialog's "Open Anyway" (which hands the file or
+  URL to its default application) is not exercised by the tests, to launch
+  nothing; the tests check that a dangerous file, web link or mail link
+  shows the dialog with Cancel as the default, and that nothing else is
+  launched.
 - Moving a window to another monitor (the surface's `notify::scale` and
   `enter-monitor` signals) is not tested: headless X has one monitor and
   one scale. The GUI unit tests call `Session::rescale` directly (whole and

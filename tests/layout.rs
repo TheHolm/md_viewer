@@ -371,3 +371,13 @@ fn single_clicks_open_links() {
         assert!(!md_viewer::layout::opens_link(presses));
     }
 }
+
+/// The spinner standing in for a graphic still being rendered is a number
+/// of text lines square, growing with the text size and the zoom.
+#[test]
+fn pending_size_is_lines_of_text() {
+    use md_viewer::layout::{pending_size, LINE_HEIGHT};
+    assert_eq!(pending_size(10.0, 1.0, 1.0), 10.0 * LINE_HEIGHT);
+    assert_eq!(pending_size(10.0, 2.0, 2.0), 40.0 * LINE_HEIGHT);
+    assert_eq!(pending_size(15.0, 0.5, 2.0), 15.0 * LINE_HEIGHT);
+}

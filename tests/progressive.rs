@@ -210,6 +210,30 @@ fn progress_shows_blocks_in_order() {
     assert_eq!(progress.take_ready(), 7..7);
 }
 
+/// A block waiting for a slow graphic can be put on the page without it:
+/// the blocks after it then follow as usual, the late graphic still counts
+/// as shown when it arrives, and nothing is left to force at the end.
+#[test]
+fn progress_forces_a_stalled_block() {
+    let mut blocks = render(DOCUMENT);
+    let jobs = jobs(&mut blocks);
+    let mut progress = Progress::new(blocks.len(), &jobs);
+    progress.complete(1);
+    progress.complete(2);
+    // The text waits for formula 0, which never comes: force it.
+    assert_eq!(progress.take_ready(), 0..0);
+    assert_eq!(progress.force_next(), Some(0));
+    assert!(progress.is_shown(0));
+    // The table and the blank line follow; the diagram waits again.
+    assert_eq!(progress.take_ready(), 1..3);
+    progress.complete(0);
+    assert!(progress.is_shown(0));
+    assert_eq!(progress.take_ready(), 3..3);
+    while progress.force_next().is_some() {}
+    assert!(progress.all_shown());
+    assert_eq!(progress.force_next(), None);
+}
+
 /// A document without graphics can be shown all at once; an empty one is
 /// shown from the start.
 #[test]
@@ -580,4 +604,30 @@ fn plan_budget_limits_newest_near_buffers() {
     ];
     assert_eq!(plan_budget(&graphics, 150), (vec![3], vec![1, 2]));
     assert_eq!(plan_budget(&graphics, 0), (vec![3], vec![1, 2, 0]));
+}
+
+/// A graphic for a block not on the page yet keeps its pixels while the
+/// page and the other waiting graphics leave room in the budget; otherwise
+/// only its size is stored, to be drawn later.
+#[test]
+fn waiting_graphics_count_against_the_budget() {
+    use md_viewer::progressive::{has_pixels, store_waiting, without_pixels};
+    let image = md_viewer::graphics::rasterize(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#,
+        15.0,
+        1.0,
+    )
+    .unwrap();
+    let bytes = image.pixels.len();
+    let kept = store_waiting(Ok(image.clone()), bytes, bytes, 3 * bytes).unwrap();
+    assert!(has_pixels(&kept));
+    let stripped = store_waiting(Ok(image.clone()), bytes, bytes + 1, 3 * bytes).unwrap();
+    assert!(!has_pixels(&stripped));
+    assert_eq!(
+        (stripped.width, stripped.height),
+        (image.width, image.height)
+    );
+    assert_eq!(stripped.max_zoom, image.max_zoom);
+    assert!(store_waiting(Err("x".into()), usize::MAX, usize::MAX, 0).is_err());
+    assert!(!has_pixels(&without_pixels(&image)));
 }

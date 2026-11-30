@@ -4,10 +4,18 @@
 #
 # check-version runs first and checks that the tag is exactly v<VERSION> and
 # that Cargo.toml agrees with the VERSION file (the single source of the
-# version). The three package steps wait only for it (`depends_on` puts the
-# workflow into DAG mode, so they then run concurrently); only
-# publish-github-release waits for all of them. All three are required: if any
-# of them fails, nothing is published. freebsd-pkg is listed first
+# version). test then checks the formatting, the dependencies (cargo-deny:
+# security advisories, licences, sources and banned networking crates, see
+# deny.toml) and runs the whole test suite on a virtual display. The three
+# package steps wait only for it (`depends_on` puts the workflow into DAG
+# mode, so they then run concurrently); every build uses --locked, so a
+# release is built from exactly the dependencies in Cargo.lock, with the
+# dependency list embedded in the binary (cargo auditable); the tools are
+# installed at pinned versions, the FreeBSD base set is checked against its
+# pinned SHA-256 and each FreeBSD package against the repository catalogue's
+# checksum. Only publish-github-release waits for all of them, and uploads a
+# SHA256SUMS file with the packages. All three are required: if any of them
+# fails, nothing is published. freebsd-pkg is listed first
 # because it is the slowest (it downloads a FreeBSD base set and the GTK
 # package closure before cross-compiling), so it is not left queued behind the
 # other two if the agent's concurrency is limited.
@@ -39,9 +47,24 @@ steps:
     commands:
       - bash scripts/check-version.sh "$CI_COMMIT_TAG"
 
-  - name: freebsd-pkg
+  - name: test
     image: rust:1.98-trixie
     depends_on: [check-version]
+    environment:
+      CARGO_TARGET_DIR: target/test
+      GDK_BACKEND: x11
+      GSK_RENDERER: cairo
+    commands:
+      - apt-get update && apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libadwaita-1-dev xvfb xauth desktop-file-utils fonts-dejavu-core python3
+      - rustup component add rustfmt
+      - cargo fmt --check
+      - cargo install cargo-deny --version 0.22.2 --locked
+      - cargo deny check
+      - xvfb-run -a -s "-screen 0 1920x1080x24" cargo test --locked
+
+  - name: freebsd-pkg
+    image: rust:1.98-trixie
+    depends_on: [test]
     # Required: FreeBSD is a supported target, so a failure here fails the
     # whole release (publish-github-release depends on this step). The sysroot
     # is assembled from a package repository whose layout is not a stable
@@ -64,6 +87,9 @@ steps:
       # future release moves a soname, re-run
       # `tar -tvJf base.txz | grep <libname>` to find the new name.
       - curl -fsSL -o /tmp/base.txz https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/base.txz
+      # Pinned: the SHA-256 FreeBSD's MANIFEST lists for 15.1-RELEASE's
+      # base.txz. Change both together when moving to another release.
+      - echo "3768988b151c20f965679062b065c63a977d6bbb9f47fd83695ec2c40790c18f  /tmp/base.txz" | sha256sum -c -
       - >-
         tar -xJf /tmp/base.txz -C /opt/freebsd-sysroot
         ./lib/libc.so.7 ./usr/lib/libc.so ./usr/lib/libc_nonshared.a
@@ -81,9 +107,13 @@ steps:
         ./usr/lib/crtbegin.o ./usr/lib/crtbeginS.o ./usr/lib/crtbeginT.o
         ./usr/lib/crtend.o ./usr/lib/crtendS.o
       - rm -f /tmp/base.txz
-      # GTK4 + libadwaita and their closure, fetched from pkg.freebsd.org.
+      # GTK4 + libadwaita and their closure, fetched from pkg.freebsd.org;
+      # each package is checked against the catalogue's checksum.
       - python3 scripts/fetch-freebsd-gtk.py --sysroot /opt/freebsd-sysroot --deps-output /opt/freebsd-deps.json
-      - cargo build --release --target x86_64-unknown-freebsd
+      # cargo auditable embeds the dependency list in the binary, so it can
+      # be checked for advisories later (`cargo audit bin`).
+      - cargo install cargo-auditable --version 0.7.8 --locked
+      - cargo auditable build --release --locked --target x86_64-unknown-freebsd
       - >-
         mkdir -p dist stage-root/usr/local/bin
         stage-root/usr/local/share/doc/md_viewer
@@ -114,21 +144,24 @@ steps:
 
   - name: deb-ubuntu2604
     image: ubuntu:26.04
-    depends_on: [check-version]
+    depends_on: [test]
     environment:
       CARGO_TARGET_DIR: target/deb-ubuntu2604
     commands:
       - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config libgtk-4-dev libadwaita-1-dev
       - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.0
       - . "$HOME/.cargo/env"
-      - cargo install cargo-deb --locked
+      - cargo install cargo-deb --version 3.8.0 --locked
+      - cargo install cargo-auditable --version 0.7.8 --locked
       - mkdir -p dist
-      # The .deb version comes from Cargo.toml, which check-version has
-      # already confirmed matches VERSION.
+      # The binary embeds its dependency list (cargo auditable); cargo deb
+      # packages it as built. The .deb version comes from Cargo.toml, which
+      # check-version has already confirmed matches VERSION.
       # --deb-revision disambiguates the two .deb outputs; cargo-deb's default
       # naming does not encode the distro, so both steps would otherwise write
       # an identically named file into the shared dist/ and one would be lost.
-      - cargo deb --deb-revision "1~ubuntu2604"
+      - cargo auditable build --release --locked
+      - cargo deb --no-build --locked --deb-revision "1~ubuntu2604"
       - cp target/deb-ubuntu2604/debian/*.deb dist/
       # Fail the release if the binary, .desktop file or icon is missing.
       - dpkg-deb -c target/deb-ubuntu2604/debian/*.deb > /tmp/deb-contents.txt
@@ -138,14 +171,16 @@ steps:
 
   - name: deb-trixie
     image: rust:1.98-trixie
-    depends_on: [check-version]
+    depends_on: [test]
     environment:
       CARGO_TARGET_DIR: target/deb-trixie
     commands:
       - apt-get update && apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libadwaita-1-dev
-      - cargo install cargo-deb --locked
+      - cargo install cargo-deb --version 3.8.0 --locked
+      - cargo install cargo-auditable --version 0.7.8 --locked
       - mkdir -p dist
-      - cargo deb --deb-revision "1~trixie"
+      - cargo auditable build --release --locked
+      - cargo deb --no-build --locked --deb-revision "1~trixie"
       - cp target/deb-trixie/debian/*.deb dist/
       - dpkg-deb -c target/deb-trixie/debian/*.deb > /tmp/deb-contents.txt
       - grep -qF 'usr/bin/md_viewer' /tmp/deb-contents.txt
@@ -166,6 +201,9 @@ steps:
       - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list
       - apt-get update && apt-get install -y --no-install-recommends gh
       - bash scripts/extract-release-notes.sh "$CI_COMMIT_TAG" RELEASE_NOTES.md > /tmp/release-notes.md
+      # Checksums of every package, published with them (not signed: they
+      # catch a corrupted or truncated download, see README.md).
+      - (cd dist && sha256sum *.deb *.pkg > SHA256SUMS && cat SHA256SUMS)
       # Create the release, or update it in place when a tag is re-released, so
       # republishing is idempotent.
       - |

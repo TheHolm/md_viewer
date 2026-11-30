@@ -3,7 +3,7 @@ name = "md_viewer"
 # Copy of the VERSION file, which is the single source of the version. Cargo
 # needs a literal value here; `cargo test` (tests/version.rs) and the release
 # pipeline (scripts/check-version.sh) fail if the two ever differ.
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.98"
 description = "Simple GTK4/libadwaita Markdown viewer"
@@ -25,7 +25,10 @@ mathra = "1.2"
 merman = { version = "0.9", default-features = false, features = ["svg", "all-diagrams", "native-fonts"] }
 # SVG rasterizer (pure Rust); system fonts for text, and raster images
 # (PNG/JPEG/GIF/WebP) embedded in an SVG are decoded too.
-resvg = { version = "0.48", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+resvg = { version = "0.48", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+# SVG path data, to estimate the cost of an SVG's paths before usvg parses
+# it (see graphics::check_path_cost); the version usvg itself uses.
+svgtypes = "0.16"
 # Decoding local image files referenced by `![alt](path)` (pure Rust: PNG,
 # JPEG, GIF and WebP; SVG files go through resvg above). Animated GIFs show
 # their first frame.
@@ -37,9 +40,18 @@ url = "2.5"
 # O_NONBLOCK, so opening a file swapped for a FIFO cannot block; already a
 # dependency of the GTK and image crates.
 libc = "0.2"
+# fstatfs without unsafe code, to refuse files on kernel file systems
+# (/proc, /sys); already a dependency of tempfile. Only the `fs` API.
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 # Decoding link fragments (`#%C3%BCber`) back to the heading text; already
 # a dependency of url.
 percent-encoding = "2.3"
+
+[profile.release]
+# Arithmetic that overflows panics (caught around each renderer, so the
+# graphic shows "renderer failed") instead of silently wrapping, so a crafted
+# size cannot wrap around into a wrong, smaller value.
+overflow-checks = true
 
 [dev-dependencies]
 tempfile = "3"

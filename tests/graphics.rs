@@ -588,6 +588,88 @@ fn svg_embedded_raster_image() {
     assert_eq!(pixel(&image, 0, 0)[3], 0);
 }
 
+/// An SVG may embed an SVG (`data:`), but not one nested a level deeper:
+/// usvg parses embedded SVGs recursively without a limit, so deep nesting
+/// could overflow the worker's stack and abort the viewer. Deep nesting is
+/// simply not drawn, and a deeply nested image renders without crashing.
+#[test]
+fn nested_data_svgs_stop_after_one_level() {
+    let wrap = |inner: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image x="0" y="0" width="8" height="8" href="data:image/svg+xml;base64,{}"/></svg>"#,
+            base64(inner.as_bytes())
+        )
+    };
+    let red = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#ff0000"/></svg>"##;
+    let one = rasterize(&wrap(red), 15.0, 1.0).unwrap();
+    assert_eq!(pixel(&one, 4, 4), [255, 0, 0, 255], "one level is drawn");
+    let two = rasterize(&wrap(&wrap(red)), 15.0, 1.0).unwrap();
+    assert_eq!(pixel(&two, 4, 4)[3], 0, "the second level is left out");
+    // Deep nesting renders (without the inner levels) instead of crashing.
+    let mut deep = red.to_string();
+    for _ in 0..30 {
+        deep = wrap(&deep);
+    }
+    let image = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || rasterize(&deep, 15.0, 1.0).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(!has_ink(&image));
+    // The flag is cleared again: the next SVG on this thread embeds fine.
+    assert_eq!(
+        pixel(&rasterize(&wrap(red), 15.0, 1.0).unwrap(), 4, 4)[3],
+        255
+    );
+}
+
+/// An SVG whose paths would turn into too many segments is refused before
+/// usvg parses it: an arc between points 10^60 apart (found by fuzzing)
+/// made usvg ask for 15 GB and abort the viewer. Ordinary arcs, even large
+/// ones, pass; inside an embedded SVG such a path is left out.
+#[test]
+fn svg_path_bombs_are_refused() {
+    use md_viewer::graphics::check_path_cost;
+    let huge = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M3 1a1 1 0 0 1-1{} 1Z"/></svg>"#,
+        "1".repeat(60)
+    );
+    let too_large = Err("SVG path has an arc too large to draw".to_string());
+    assert_eq!(check_path_cost(&huge), too_large);
+    assert_eq!(rasterize(&huge, 15.0, 1.0).map(|_| ()), too_large);
+    // Many ordinary arcs add up too.
+    let many = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M0 0{}"/></svg>"#,
+        "a9 9 0 0 1 1 1".repeat(1_700_000)
+    );
+    assert_eq!(
+        check_path_cost(&many),
+        Err("SVG paths too complex (over 8000000 segments)".to_string())
+    );
+    // Absolute arcs, relative arcs after moves, and a radius given large.
+    for path in [
+        "M0 0A5 5 0 0 1 10 10Z",
+        "m5 5h10v10a3 3 0 1 0-6 0l1 1c1 1 2 2 3 3s1 1 2 2q1 1 2 2t3 3z",
+        "M0 0a100000000 100000000 0 1 1 1 1",
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="{path}"/></svg>"#
+        );
+        assert_eq!(check_path_cost(&svg), Ok(()), "{path}");
+        assert!(rasterize(&svg, 15.0, 1.0).is_ok(), "{path}");
+    }
+    let exponent = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><path d="M0 0A1e300 1 0 0 1 1 1"/></svg>"#;
+    assert!(check_path_cost(exponent).is_err(), "a radius given huge");
+    assert_eq!(check_path_cost("not xml <"), Ok(()), "left to usvg");
+    let nested = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:image/svg+xml;base64,{}"/></svg>"#,
+        base64(huge.as_bytes())
+    );
+    let image = rasterize(&nested, 15.0, 1.0).unwrap();
+    assert!(!has_ink(&image));
+}
+
 /// An image file that is not a regular file is refused at once (a FIFO
 /// would block the worker forever, `/dev/zero` never ends), with the reason
 /// in the placeholder.
@@ -994,6 +1076,35 @@ fn png_bomb_is_refused_from_its_header() {
     png[29..33].copy_from_slice(&crc.to_be_bytes());
     std::fs::write(&path, &png).unwrap();
     assert_too_large(decode_image(&path, &RasterSettings::default()));
+}
+
+/// A raster image embedded in an SVG whose header claims more than
+/// `EMBEDDED_MAX_PIXELS` is left out, even when each side is within the
+/// size limit: a square 10,000 px a side would decode to 400 MB.
+#[test]
+fn embedded_raster_bomb_is_left_out() {
+    let dir = temp_dir();
+    let path = write_image(dir.path(), "bomb.png", 1, 1, [255, 0, 0, 255]);
+    let mut png = std::fs::read(&path).unwrap();
+    let embed = |png: &[u8]| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" preserveAspectRatio="none" href="data:image/png;base64,{}"/></svg>"#,
+            base64(png)
+        )
+    };
+    // The real 1x1 image is drawn.
+    assert_eq!(
+        pixel(&rasterize(&embed(&png), 15.0, 1.0).unwrap(), 4, 4)[3],
+        255
+    );
+    png[16..20].copy_from_slice(&10_000u32.to_be_bytes());
+    png[20..24].copy_from_slice(&10_000u32.to_be_bytes());
+    let crc = crc32(&png[12..29]);
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    assert!(10_000 <= FALLBACK_MAX_PX[0], "each side alone is allowed");
+    assert!(10_000u64 * 10_000 > md_viewer::graphics::EMBEDDED_MAX_PIXELS);
+    let image = rasterize(&embed(&png), 15.0, 1.0).unwrap();
+    assert!(!has_ink(&image), "left out without being decoded");
 }
 
 /// The limit applies to the picture as shown: a sideways photo (Exif

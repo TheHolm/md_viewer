@@ -86,3 +86,16 @@ fn no_network_apis_in_source() {
     }
     assert!(checked >= 5, "only {checked} source files checked");
 }
+
+/// The release pipeline's `cargo deny` configuration bans every network
+/// crate listed here too, so a release fails even before the tests run.
+#[test]
+fn deny_config_bans_network_crates() {
+    let config = std::fs::read_to_string(root().join("deny.toml")).expect("read deny.toml");
+    for name in NETWORK_CRATES {
+        assert!(
+            config.contains(&format!("{{ crate = \"{name}\", ")),
+            "deny.toml does not ban {name}"
+        );
+    }
+}

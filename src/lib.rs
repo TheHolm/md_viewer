@@ -8,6 +8,7 @@
 
 mod casefold;
 pub mod graphics;
+pub mod hidden;
 pub mod layout;
 pub mod links;
 pub mod progressive;
@@ -694,46 +695,130 @@ fn markup_attributes(style: Style) -> String {
 }
 
 /// The largest file the viewer reads: a document, an image, or an image an
-/// SVG refers to.
-pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// SVG refers to. Far beyond any real Markdown file or picture, and small
+/// enough that reading one cannot exhaust memory.
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Reads the file at `path`, refusing anything that is not a regular file
 /// (a FIFO would block the reader forever, a device like `/dev/zero` never
-/// ends) and anything larger than `limit` bytes. The type and size are
-/// checked before the file is opened, and at most `limit + 1` bytes are read,
-/// so a file growing meanwhile is refused too. Errors are `InvalidInput`
-/// with a message saying why.
+/// ends), a file on a kernel file system (see [`kernel_file_system`]) and
+/// anything larger than `limit` bytes. The type and size are checked before
+/// the file is opened and again on the opened file, and at most `limit + 1`
+/// bytes are read, so a file growing meanwhile is refused too. Errors are
+/// `InvalidInput` with a message saying why.
 pub fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let refuse = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
-    let too_large = |size: u64| {
-        refuse(format!(
-            "file too large ({}, limit {})",
-            size_text(size),
-            size_text(limit)
-        ))
-    };
+    let file = open_checked(path, limit)?;
+    if let Some(name) = kernel_file_system(&file) {
+        return Err(refused(format!("file is on a kernel file system ({name})")));
+    }
+    read_open(file, limit)
+}
+
+/// An `InvalidInput` error saying why a file is refused.
+fn refused(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// The "file too large" error for a file of `size` bytes over `limit`.
+fn too_large(size: u64, limit: u64) -> io::Error {
+    refused(format!(
+        "file too large ({}, limit {})",
+        size_text(size),
+        size_text(limit)
+    ))
+}
+
+/// Opens `path` for [`read_limited`] after checking that it is a regular
+/// file of at most `limit` bytes, then checks the opened file again (the
+/// path may have been replaced in between).
+fn open_checked(path: &Path, limit: u64) -> io::Result<fs::File> {
     let check = |metadata: &fs::Metadata| {
         if !metadata.is_file() {
-            return Err(refuse("not a regular file".to_string()));
+            return Err(refused("not a regular file".to_string()));
         }
         if metadata.len() > limit {
-            return Err(too_large(metadata.len()));
+            return Err(too_large(metadata.len(), limit));
         }
         Ok(())
     };
     check(&fs::metadata(path)?)?;
     let file = open_nonblocking(path)?;
-    // The path may have been replaced since it was checked: check what was
-    // actually opened.
-    let metadata = file.metadata()?;
-    check(&metadata)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    check(&file.metadata()?)?;
+    Ok(file)
+}
+
+/// Reads the opened `file`, at most `limit` bytes (reading one more to tell
+/// whether it holds more than it said).
+fn read_open(file: fs::File, limit: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::with_capacity(usize::try_from(size.min(limit)).unwrap_or(0));
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(too_large(bytes.len() as u64));
+        return Err(too_large(bytes.len() as u64, limit));
     }
     Ok(bytes)
+}
+
+/// The name of the kernel file system the opened `file` is on, or `None`
+/// for an ordinary one. Files there (`/proc`, `/sys`, debugfs, ...) report
+/// a size of 0 but can read without end (`/proc/self/pagemap`) or describe
+/// the running system (`/proc/self/environ`); no document or picture has a
+/// reason to be there. Checked on the opened file, so the path cannot be
+/// swapped after the check.
+pub fn kernel_file_system(file: &fs::File) -> Option<&'static str> {
+    kernel_file_system_of(file)
+}
+
+/// [`kernel_file_system`] on Linux: by file system magic number (see
+/// `statfs(2)`).
+#[cfg(target_os = "linux")]
+fn kernel_file_system_of(file: &fs::File) -> Option<&'static str> {
+    let stat = rustix::fs::fstatfs(file).ok()?;
+    // The type is a signed kernel long; the magic numbers are 32-bit.
+    linux_kernel_file_system(stat.f_type as u64 & 0xffff_ffff)
+}
+
+/// The name of the Linux kernel file system with the `statfs` magic number
+/// `magic`, `None` for any other file system.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_kernel_file_system(magic: u64) -> Option<&'static str> {
+    match magic {
+        0x9fa0 => Some("proc"),
+        0x6265_6572 => Some("sysfs"),
+        0x6462_6720 => Some("debugfs"),
+        0x7472_6163 => Some("tracefs"),
+        0x7363_6673 => Some("securityfs"),
+        0x6367_7270 => Some("cgroup2"),
+        0x0027_e0eb => Some("cgroup"),
+        0x6265_6570 => Some("configfs"),
+        0xcafe_4a11 => Some("bpf"),
+        0xde5e_81e4 => Some("efivarfs"),
+        0x6165_676c => Some("pstore"),
+        0x1cd1 => Some("devpts"),
+        _ => None,
+    }
+}
+
+/// [`kernel_file_system`] on FreeBSD: by file system type name.
+#[cfg(target_os = "freebsd")]
+fn kernel_file_system_of(file: &fs::File) -> Option<&'static str> {
+    let stat = rustix::fs::fstatfs(file).ok()?;
+    let name: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    ["procfs", "linprocfs", "linsysfs", "devfs", "fdescfs"]
+        .into_iter()
+        .find(|known| known.as_bytes() == name.as_slice())
+}
+
+/// [`kernel_file_system`] elsewhere: not known, nothing is refused.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn kernel_file_system_of(_file: &fs::File) -> Option<&'static str> {
+    None
 }
 
 /// Reads at most the first `len` bytes of the regular file at `path`
@@ -831,16 +916,28 @@ fn resolve_images_in(inlines: &mut [Inline], document: &Path) {
 }
 
 /// Builds the user-facing message for a document that could not be opened.
+/// The path is shown with its hidden characters written out
+/// ([`hidden::display_safe`]).
 pub fn error_message(path: &Path, error: &io::Error) -> String {
-    format!("Cannot open {}: {}", path.display(), error)
+    format!(
+        "Cannot open {}: {}",
+        hidden::display_safe(&path.display().to_string()),
+        error
+    )
 }
 
 /// Returns the window title for a document at `path`: the file name followed
 /// by the application name, or just the application name if the path has no
-/// file name component.
+/// file name component. Hidden characters in the name (bidirectional
+/// controls, newlines, ...) are written out ([`hidden::display_safe`]), so a
+/// crafted name cannot disguise itself in the title.
 pub fn window_title(path: &Path) -> String {
     match path.file_name() {
-        Some(name) => format!("{} — {}", name.to_string_lossy(), APP_NAME),
+        Some(name) => format!(
+            "{} — {}",
+            hidden::display_safe(&name.to_string_lossy()),
+            APP_NAME
+        ),
         None => APP_NAME.to_string(),
     }
 }
@@ -865,7 +962,123 @@ pub fn render(source: &str) -> Vec<Block> {
     for event in Parser::new_ext(source, options) {
         renderer.event(event);
     }
-    renderer.blocks
+    limit_blocks(renderer.blocks)
+}
+
+/// The most cells a table may have to be shown as a grid; every cell is a
+/// widget built on the GUI thread, so a crafted table of a million cells
+/// would freeze the window. A larger table is shown as text instead (see
+/// [`limit_blocks`]).
+pub const MAX_TABLE_CELLS: usize = 10_000;
+
+/// The most table cells a whole document may show as grids; tables after
+/// that are shown as text.
+pub const MAX_DOCUMENT_CELLS: usize = 100_000;
+
+/// The most bytes of code one code card may hold (the card is a single
+/// label, laid out at once); larger code is shown as text instead.
+pub const MAX_CODE_CARD_BYTES: usize = 1024 * 1024;
+
+/// The most code cards a document may have; later code blocks are shown
+/// as text.
+pub const MAX_CODE_CARDS: usize = 10_000;
+
+/// Replaces the tables and code blocks that would be too costly to build
+/// as widgets (over [`MAX_TABLE_CELLS`], [`MAX_DOCUMENT_CELLS`],
+/// [`MAX_CODE_CARD_BYTES`] or [`MAX_CODE_CARDS`]) with text in code style
+/// and a note saying why, and merges the text blocks that then follow each
+/// other. The text view handles a lot of text far better than as many
+/// widgets. A table's cells become one line per row, separated by ` | `;
+/// code keeps its hidden characters written out, as on a card, but has no
+/// copy button.
+fn limit_blocks(blocks: Vec<Block>) -> Vec<Block> {
+    let mut cells = 0;
+    let mut cards = 0;
+    let mut limited: Vec<Block> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let replacement = match &block {
+            Block::Table(table) => {
+                let count = table.columns() * (table.rows.len() + 1);
+                if count > MAX_TABLE_CELLS || cells + count > MAX_DOCUMENT_CELLS {
+                    let note = if count > MAX_TABLE_CELLS {
+                        format!(
+                            "table too large to lay out ({count} cells, limit {MAX_TABLE_CELLS})"
+                        )
+                    } else {
+                        format!(
+                            "too many table cells in this document (limit {MAX_DOCUMENT_CELLS})"
+                        )
+                    };
+                    Some((table_as_text(table), note))
+                } else {
+                    cells += count;
+                    None
+                }
+            }
+            Block::Code(code) => {
+                if code.text.len() > MAX_CODE_CARD_BYTES || cards >= MAX_CODE_CARDS {
+                    let note = if code.text.len() > MAX_CODE_CARD_BYTES {
+                        format!(
+                            "code too large for a card ({}, limit {}); no copy button",
+                            size_text(code.text.len() as u64),
+                            size_text(MAX_CODE_CARD_BYTES as u64)
+                        )
+                    } else {
+                        format!("too many code blocks in this document (limit {MAX_CODE_CARDS}); no copy button")
+                    };
+                    Some((hidden::code_display(&code.text), note))
+                } else {
+                    cards += 1;
+                    None
+                }
+            }
+            Block::Text(_) | Block::Mermaid(_) => None,
+        };
+        let block = match replacement {
+            None => block,
+            Some((text, note)) => Block::Text(vec![
+                Inline::Text(Span {
+                    text,
+                    styles: vec![Style::CodeBlock],
+                    link: None,
+                }),
+                Inline::Text(Span {
+                    text: format!("\n⚠ {note}"),
+                    styles: vec![Style::Image],
+                    link: None,
+                }),
+            ]),
+        };
+        match (limited.last_mut(), block) {
+            (Some(Block::Text(previous)), Block::Text(inlines)) => {
+                for inline in inlines {
+                    match inline {
+                        Inline::Text(span) => {
+                            push_inline(previous, &span.text, span.styles, span.link)
+                        }
+                        other => previous.push(other),
+                    }
+                }
+            }
+            (_, block) => limited.push(block),
+        }
+    }
+    limited
+}
+
+/// A table as text: one line per row (the header first), its cells' text
+/// separated by ` | `.
+fn table_as_text(table: &Table) -> String {
+    std::iter::once(&table.header)
+        .chain(&table.rows)
+        .map(|row| {
+            row.iter()
+                .map(|cell| label_text(cell).text)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A table being collected cell by cell until its end tag arrives.
@@ -967,9 +1180,11 @@ impl Renderer {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
             Event::Text(text) => self.text(&text),
+            // Inline code shows its hidden characters written out, so a
+            // bidirectional control in it cannot reorder the line.
             Event::Code(text) => {
                 self.style_stack.push(Style::Code);
-                self.text(&text);
+                self.text(&hidden::code_display(&text));
                 self.style_stack.pop();
             }
             Event::Html(text) | Event::InlineHtml(text) => self.text(&text),
@@ -1399,13 +1614,58 @@ mod tests {
             .is_file());
     }
 
+    /// A file that holds more than its size said when it was checked (as
+    /// if it grew meanwhile) is still refused: at most `limit + 1` bytes
+    /// are read. Linux `/proc` files report size 0 but have content, which
+    /// stands in for a file growing after the check (`read_limited` itself
+    /// refuses them, so the reading step is tested on its own).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn read_open_refuses_a_file_that_grew() {
+        let path = Path::new("/proc/self/status");
+        let file = || open_checked(path, 10).unwrap();
+        assert_eq!(file().metadata().unwrap().len(), 0);
+        let error = read_open(file(), 10).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "file too large (11 bytes, limit 10 bytes)"
+        );
+        assert!(!read_open(file(), MAX_FILE_BYTES).unwrap().is_empty());
+    }
+
+    /// Every Linux kernel file system refused is known by its magic number;
+    /// ordinary ones (ext4, tmpfs, btrfs) are not refused.
+    #[test]
+    fn linux_kernel_file_systems() {
+        for (magic, name) in [
+            (0x9fa0, "proc"),
+            (0x6265_6572, "sysfs"),
+            (0x6462_6720, "debugfs"),
+            (0x7472_6163, "tracefs"),
+            (0x7363_6673, "securityfs"),
+            (0x6367_7270, "cgroup2"),
+            (0x0027_e0eb, "cgroup"),
+            (0x6265_6570, "configfs"),
+            (0xcafe_4a11, "bpf"),
+            (0xde5e_81e4, "efivarfs"),
+            (0x6165_676c, "pstore"),
+            (0x1cd1, "devpts"),
+        ] {
+            assert_eq!(linux_kernel_file_system(magic), Some(name));
+        }
+        for ordinary in [0xef53, 0x0102_1994, 0x9123_683e] {
+            assert_eq!(linux_kernel_file_system(ordinary), None);
+        }
+    }
+
     /// Sizes in messages are bytes below 1 MiB, whole MiB above.
     #[test]
     fn size_text_units() {
         assert_eq!(size_text(0), "0 bytes");
         assert_eq!(size_text(1024 * 1024 - 1), "1048575 bytes");
         assert_eq!(size_text(1024 * 1024), "1 MiB");
-        assert_eq!(size_text(MAX_FILE_BYTES), "512 MiB");
+        assert_eq!(size_text(MAX_FILE_BYTES), "64 MiB");
     }
 
     /// Builds a text block of unstyled spans, for brevity.

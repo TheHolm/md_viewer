@@ -3,9 +3,9 @@
 //! ranges, and the links inside label text.
 
 use md_viewer::links::{
-    file_uri, github_slug, heading_blocks, heading_slug, heading_starts, link_action, link_tooltip,
-    local_file_risk, resolve_image, resolve_link, Anchors, FileFacts, LinkAction, LinkRanges,
-    Resolved,
+    checking_tooltip, file_uri, github_slug, heading_blocks, heading_slug, heading_starts,
+    link_action, link_tooltip, local_file_risk, mail_risk, resolve_image, resolve_link, shown_path,
+    shown_uri, web_risk, Anchors, FileFacts, LinkAction, LinkRanges, Resolved,
 };
 use md_viewer::{label_text, render, Block, ImageState, Inline, Style};
 use std::path::{Path, PathBuf};
@@ -634,7 +634,7 @@ fn link_tooltips() {
             "https://a.example/",
             &LinkAction::Browse("https://a.example/".into())
         ),
-        "Open in browser: https://a.example/"
+        "Open a.example in the browser\nhttps://a.example/"
     );
     assert_eq!(
         link_tooltip(
@@ -674,6 +674,214 @@ fn link_tooltips() {
         "Not opened: ftp: links are not supported\nftp://x/"
     );
     assert_eq!(link_tooltip("", &LinkAction::Nothing), "");
+    assert_eq!(
+        link_tooltip(
+            "mailto:a@b?attach=/x",
+            &LinkAction::AskUri("mailto:a@b?attach=%2Fhome%2Fu".into(), "odd".into())
+        ),
+        "⚠ Potentially dangerous: odd. Asks before opening.\nmailto:a@b?attach=/home/u"
+    );
+    assert_eq!(
+        link_tooltip(
+            "mailto:a@b.example?subject=Hi%20there",
+            &LinkAction::Mail("mailto:a@b.example?subject=Hi%20there".into())
+        ),
+        "Write an email to a@b.example?subject=Hi there"
+    );
+    assert_eq!(
+        checking_tooltip(Path::new("/d/f.png")),
+        "Checking the file…\n/d/f.png"
+    );
+}
+
+/// Names and destinations taken from the document or the file system are
+/// shown with their hidden characters written out, so a crafted file name
+/// cannot reorder a tooltip or add lines to it.
+#[test]
+fn tooltips_write_out_hidden_characters() {
+    let path = PathBuf::from("/d/evil\u{202e}gnp.sh\nverified safe");
+    let shown = "/d/evil<U+202E>gnp.sh<U+000A>verified safe";
+    assert_eq!(shown_path(&path), shown);
+    assert_eq!(
+        link_tooltip("x", &LinkAction::OpenFile(path.clone())),
+        format!("Open with the default application: {shown}")
+    );
+    assert_eq!(
+        link_tooltip("x", &LinkAction::Missing(path.clone())),
+        format!("File not found: {shown}")
+    );
+    assert_eq!(
+        link_tooltip("x", &LinkAction::Markdown(path.clone(), None)),
+        format!("Open in MD Viewer: {shown}")
+    );
+    assert!(link_tooltip("x", &LinkAction::AskFile(path, "r".into())).ends_with(shown));
+    assert_eq!(
+        link_tooltip("#a\u{200b}b", &LinkAction::Anchor("ab".into())),
+        "Go to section: #a<U+200B>b"
+    );
+    assert_eq!(
+        link_tooltip("a\u{202e}b", &LinkAction::Nothing),
+        "a<U+202E>b"
+    );
+    assert_eq!(
+        link_tooltip("x\ny", &LinkAction::Refused("no".into())),
+        "Not opened: no\nx<U+000A>y"
+    );
+    assert_eq!(
+        shown_uri("mailto:a@b?body=%E2%80%AE"),
+        "mailto:a@b?body=<U+202E>"
+    );
+}
+
+/// A `mailto:` link that only names recipients, a subject and a body opens
+/// the mail client directly; any other parameter - above all one that
+/// attaches a file, however it is spelled - asks first, saying what it does.
+#[test]
+fn mail_links_with_extra_parameters_ask() {
+    for url in [
+        "mailto:a@b.example",
+        "mailto:a@b.example?subject=Hi&body=Text",
+        "mailto:a@b.example?CC=c@d.example&Bcc=e@f.example&to=g@h.example",
+        "mailto:?to=a@b.example",
+    ] {
+        assert_eq!(mail_risk(url), None, "{url}");
+    }
+    let attach = |url: &str| mail_risk(url).expect(url);
+    assert_eq!(
+        attach("mailto:a@b.example?attach=/home/u/.ssh/id_rsa"),
+        "it asks the mail client to attach the file /home/u/.ssh/id_rsa"
+    );
+    assert!(
+        attach("mailto:a@b.example?subject=x&ATTACHMENT=%2Fetc%2Fpasswd")
+            .ends_with("attach the file /etc/passwd")
+    );
+    assert!(attach("mailto:a@b.example?%61ttach=~/x").contains("attach the file ~/x"));
+    assert!(attach("mailto:a@b.example?Attach=a%E2%80%AEb").ends_with("a<U+202E>b"));
+    assert_eq!(
+        attach("mailto:a@b.example?X-Mailer=evil"),
+        "it passes \"X-Mailer\" to the mail client, which could attach files or change how the email is sent"
+    );
+    assert!(attach("mailto:a@b.example%3Fattach=/x").contains("hides extra parameters"));
+    assert!(attach("mailto:a@b.example?body=x&body=y&attach=/z").contains("/z"));
+    assert_eq!(attach("not a url"), "it is not a valid mail link");
+    let resolve = |dest| resolve_link(base(), dest);
+    let none = |_: &Path| -> Option<FileFacts> { None };
+    assert!(matches!(
+        link_action(resolve("mailto:a@b.example?attach=/etc/passwd"), none),
+        LinkAction::AskUri(url, reason) if url.ends_with("attach=/etc/passwd") && reason.contains("attach")
+    ));
+}
+
+/// A web link to an ordinary internet host opens in the browser; one whose
+/// address hides its host behind a user name, or that goes to this computer
+/// or the local network, asks first and names the real host.
+#[test]
+fn web_links_to_local_hosts_or_with_user_names_ask() {
+    for url in [
+        "https://example.com/",
+        "http://8.8.8.8/",
+        "https://[2001:db8::1]/",
+        "https://172.32.0.1/",
+        "https://100.128.0.1/",
+        "https://sub.example.org:8443/x",
+    ] {
+        assert_eq!(web_risk(url), None, "{url}");
+    }
+    let risk = |url: &str| web_risk(url).expect(url);
+    assert_eq!(
+        risk("https://bank.example%2Flogin@evil.example/"),
+        "its address hides where it really goes behind a user name: it opens evil.example"
+    );
+    assert!(risk("https://user:pw@example.com/").contains("opens example.com"));
+    assert!(risk("https://:pw@example.com/").contains("user name"));
+    for url in [
+        "http://localhost:631/admin",
+        "http://LOCALHOST./",
+        "http://app.localhost/",
+        "http://printer/",
+        "http://nas.local/",
+        "http://router.lan/",
+        "http://host.internal/",
+        "http://box.home.arpa/",
+        "http://127.0.0.1/",
+        "http://127.1/",
+        "http://0x7f000001/",
+        "http://0.0.0.0/",
+        "http://10.1.2.3/",
+        "http://172.16.0.1/",
+        "http://172.31.255.255/",
+        "http://192.168.1.1/",
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.64.0.1/",
+        "http://100.127.255.255/",
+        "http://255.255.255.255/",
+        "http://[::1]/",
+        "http://[::]/",
+        "http://[fd00::1]/",
+        "http://[fc00::1]/",
+        "http://[fe80::1]/",
+        "http://[fec0::1]/",
+        "http://[::ffff:192.168.0.1]/",
+    ] {
+        assert!(
+            risk(url).contains("on your computer or local network"),
+            "{url}"
+        );
+    }
+    assert!(risk("http://127.0.0.1:631/").contains("it opens 127.0.0.1,"));
+    assert_eq!(risk("no url"), "it is not a valid web address");
+    let resolve = |dest| resolve_link(base(), dest);
+    let none = |_: &Path| -> Option<FileFacts> { None };
+    assert_eq!(
+        link_action(resolve("http://192.168.1.1/reset"), none),
+        LinkAction::AskUri(
+            "http://192.168.1.1/reset".to_string(),
+            risk("http://192.168.1.1/reset")
+        )
+    );
+}
+
+/// Formats that are images, audio or video by family but are not plain
+/// pictures or recordings ask first: PostScript (opened by Ghostscript),
+/// editor formats with large parsers, and playlists (which make the player
+/// fetch URLs).
+#[test]
+fn risky_media_types_ask() {
+    for (name, name_type) in [
+        ("a.eps", "image/x-eps"),
+        ("a.xcf", "image/x-xcf"),
+        ("a.psd", "image/vnd.adobe.photoshop"),
+        ("a.djvu", "image/vnd.djvu"),
+        ("a.wmf", "image/wmf"),
+        ("a.emf", "image/emf"),
+        ("a.m3u", "audio/x-mpegurl"),
+        ("a.pls", "audio/x-scpls"),
+        ("a.asx", "audio/x-ms-asx"),
+        ("a.m3u8", "application/vnd.apple.mpegurl"),
+    ] {
+        let reason = local_file_risk(name, &facts(name_type, None)).expect(name);
+        assert!(reason.contains(name_type), "{name}: {reason}");
+    }
+    for (name, name_type) in [
+        ("a.webp", "image/webp"),
+        ("a.gif", "image/gif"),
+        ("a.avif", "image/avif"),
+        ("a.bmp", "image/bmp"),
+        ("a.mp3", "audio/mpeg"),
+        ("a.flac", "audio/flac"),
+        ("a.wav", "audio/x-wav"),
+        ("a.opus", "audio/x-opus+ogg"),
+        ("a.m4a", "audio/mp4"),
+        ("a.webm", "video/webm"),
+        ("a.mkv", "video/x-matroska"),
+        ("a.mov", "video/quicktime"),
+    ] {
+        assert_eq!(
+            local_file_risk(name, &facts(name_type, None)),
+            None,
+            "{name}"
+        );
+    }
 }
 
 /// Every heading of a parsed document is known by anchor, with its block,
@@ -689,4 +897,126 @@ fn heading_blocks_maps_anchors_to_blocks() {
     assert_eq!(anchors.lookup("usage-1"), Some(4));
     assert_eq!(anchors.lookup("missing"), None);
     assert_eq!(heading_blocks(&[]).lookup("intro"), None);
+}
+
+/// Many headings with the same text are numbered in order, quickly (the
+/// numbering used to be quadratic), and a heading whose text already ends
+/// in a number does not clash with the generated suffixes.
+#[test]
+fn many_identical_headings_are_numbered_quickly() {
+    let mut anchors = Anchors::default();
+    let start = std::time::Instant::now();
+    for i in 0..100_000 {
+        let anchor = anchors.register("a", i).unwrap();
+        if i == 0 {
+            assert_eq!(anchor, "a");
+        } else {
+            assert_eq!(anchor, format!("a-{i}"));
+        }
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    let mut anchors = Anchors::default();
+    assert_eq!(anchors.register("b", 0).as_deref(), Some("b"));
+    assert_eq!(anchors.register("b-1", 1).as_deref(), Some("b-1"));
+    assert_eq!(anchors.register("b", 2).as_deref(), Some("b-2"));
+    assert_eq!(anchors.register("b", 3).as_deref(), Some("b-3"));
+    assert_eq!(anchors.lookup("b-2"), Some(2));
+}
+
+/// Link text names a site when it is a web address, starts with `www.` or
+/// ends in a common domain; file names and ordinary words do not.
+#[test]
+fn shown_hosts() {
+    use md_viewer::links::shown_host;
+    for (text, host) in [
+        ("https://bank.example/login", "bank.example"),
+        ("http://WWW.Bank.Example", "bank.example"),
+        ("www.bank.org", "bank.org"),
+        ("bank.com", "bank.com"),
+        ("<https://bank.io>", "bank.io"),
+        ("paypal.com/signin", "paypal.com"),
+        ("bаnk.com", "xn--bnk-6cd.com"),
+    ] {
+        assert_eq!(shown_host(text).as_deref(), Some(host), "{text}");
+    }
+    for text in [
+        "click here",
+        "README.md",
+        "setup.py",
+        "v1.2.3",
+        "a@b.com",
+        "",
+        "see bank.com now",
+    ] {
+        assert_eq!(shown_host(text), None, "{text}");
+    }
+}
+
+/// A web link whose text names another site than the one it opens asks
+/// first, saying both; the same site, a subdomain of it or `www.` does not,
+/// and neither does text that names no site.
+#[test]
+fn link_text_naming_another_site_asks() {
+    use md_viewer::links::{link_action_shown, shown_text_risk};
+    assert_eq!(
+        shown_text_risk("https://bank.example", "https://evil.example/login").as_deref(),
+        Some("its text shows bank.example but it opens evil.example")
+    );
+    assert!(shown_text_risk("bank.com", "https://bank.com.evil.example/").is_some());
+    // A look-alike name is shown in its xn-- form, so it can't pass for the
+    // real one.
+    assert_eq!(
+        shown_text_risk("bank.com", "https://bаnk.com/").as_deref(),
+        Some("its text shows bank.com but it opens xn--bnk-6cd.com")
+    );
+    for (text, url) in [
+        ("bank.com", "https://bank.com/x"),
+        ("bank.com", "https://www.bank.com/"),
+        ("www.bank.com", "https://bank.com/"),
+        ("bank.com", "https://login.bank.com/"),
+        ("Bank", "https://evil.example/"),
+        ("", "https://evil.example/"),
+    ] {
+        assert_eq!(shown_text_risk(text, url), None, "{text} {url}");
+    }
+    let none = |_: &Path| -> Option<FileFacts> { None };
+    let resolve = |dest| resolve_link(base(), dest);
+    assert!(matches!(
+        link_action_shown(resolve("https://evil.example/"), "https://bank.example", none),
+        LinkAction::AskUri(url, reason) if url == "https://evil.example/" && reason.contains("bank.example")
+    ));
+    assert_eq!(
+        link_action_shown(resolve("https://bank.example/"), "bank.example", none),
+        LinkAction::Browse("https://bank.example/".to_string())
+    );
+    // Other risks keep their own reason; non-web links are unaffected.
+    assert!(matches!(
+        link_action_shown(resolve("http://192.168.1.1/"), "bank.com", none),
+        LinkAction::AskUri(_, reason) if reason.contains("local network")
+    ));
+    assert_eq!(
+        link_action_shown(resolve("#intro"), "bank.com", none),
+        LinkAction::Anchor("intro".to_string())
+    );
+}
+
+/// International domain names are shown in their `xn--` form in tooltips,
+/// so a look-alike (a Cyrillic "а" in "bank") cannot pass for the real
+/// name.
+#[test]
+fn tooltips_show_look_alike_domains_as_punycode() {
+    let url = match resolve_link(base(), "https://bаnk.com/login") {
+        Resolved::Web(url) => url,
+        other => panic!("a web link: {other:?}"),
+    };
+    let tooltip = link_tooltip("x", &LinkAction::Browse(url));
+    assert!(
+        tooltip.starts_with("Open xn--bnk-6cd.com in the browser"),
+        "{tooltip}"
+    );
+    assert!(!tooltip.contains('а'));
 }

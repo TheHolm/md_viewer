@@ -36,9 +36,12 @@ Raise them only when every target platform ships the newer version.
   with its own bundled math font
 - `merman` (features `svg`, `all-diagrams`) - Mermaid diagrams to SVG, pure
   Rust; used through its resvg-safe pipeline (labels as SVG text)
-- `resvg` (features `text`, `system-fonts`, `memmap-fonts`,
-  `raster-images`) - rasterizes every SVG; SVG text uses the system fonts,
-  and raster images embedded in an SVG are decoded too
+- `resvg` (features `text`, `system-fonts`, `raster-images`; not
+  `memmap-fonts`, see "Fonts" under "Gotchas and techniques") - rasterizes
+  every SVG; SVG text uses the system fonts, and raster images embedded in
+  an SVG are decoded too
+- `rustix` (`fs` only) - `fstatfs` without unsafe code, to refuse files on
+  kernel file systems
 - `image` (default features off; `png`, `jpeg`, `gif`, `webp`) - decodes
   local image files for `![alt](path)`, pure Rust. Animated GIFs show only
   their first frame; `.svg` image files are rasterized with the resvg path
@@ -87,7 +90,10 @@ run there; runtime verification on a real FreeBSD system is a manual step.
     `glib::timeout_add_local` that stops when idle), stores them with their
     blocks and appends each block once it and every block before it are
     complete (`progressive::Progress`). Content is only ever appended, so
-    nothing on the page moves. The frontier advances as the user scrolls
+    nothing on the page moves - except after a block waited more than
+    `progressive::STALL_MS` for a graphic and went on the page with a
+    spinner in its place (see "Slow graphics" under "Gotchas and
+    techniques"). The frontier advances as the user scrolls
     near the end of what is rendered (`Session::advance_frontier`), so a very
     large document only renders the graphics near the view; the workers wait
     on a condition variable for more jobs (`Pool::submit`) instead of
@@ -226,13 +232,20 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   `image::Limits` as a backstop, so a decompression bomb costs nothing.
   Files are read through `md_viewer::read_limited`: regular files only
   (checked before opening, so a FIFO cannot block and `/dev/zero` cannot
-  fill memory) and at most `MAX_FILE_BYTES` (512 MiB). This covers the
+  fill memory), not on a kernel file system (`kernel_file_system`: proc,
+  sysfs, debugfs, ... on Linux by magic number, procfs/devfs/fdescfs/
+  linprocfs/linsysfs on FreeBSD by name, checked on the opened file) and at
+  most `MAX_FILE_BYTES` (64 MiB). This covers the
   document, image files and the files an SVG file's `<image href>` names;
   those resolve against the SVG's folder (`svg_options_for`, a custom
   usvg `ImageHrefResolver`), and formulas and diagrams cannot refer to files
   at all. Raster images embedded in an SVG (files or `data:` URLs) are
-  checked from their header against the size limit before resvg decodes
-  them.
+  checked from their header against the size limit and
+  `EMBEDDED_MAX_PIXELS` (64 Mpx) before resvg decodes them, and an SVG
+  embedded in an embedded SVG is left out (`one_nested_svg`, a thread-local
+  flag): usvg parses embedded SVGs recursively with no depth limit, and a
+  stack overflow aborts the process. Render workers run with
+  `progressive::WORKER_STACK_BYTES` (16 MiB) of stack for the same reason.
 - Memory: `Image::pixels` is an `Arc<Vec<u8>>` shared by the cache, the
   document and the GTK texture (`SharedPixels`, `glib::Bytes::from_owned`,
   no copy); a block's results are cleared from the parsed document once it
@@ -295,6 +308,16 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   zero-width regex matches are skipped), `char_ranges` (byte to
   character-offset ranges for the text buffer) and the match navigation
   helpers (`next_index`, `first_at_or_after`).
+- `src/hidden.rs` (`md_viewer::hidden`) - characters that are invisible or
+  reorder text (C0/C1 controls and DEL, bidirectional controls, zero-width
+  and other invisible characters, `hidden_kind`), pure and tested:
+  `display_safe` writes every one as `<U+XXXX>` (for file names, paths and
+  destinations in tooltips, dialogs, error messages and the window title),
+  `code_display` does the same for code but keeps tabs, newlines and CRLF
+  (inline code is written out by the renderer; code cards show and search
+  `code_display` while the copy button copies `clipboard_text` exactly),
+  and `hidden_in_code`/`hidden_summary`/`hidden_warning` list them for a
+  code card's "⚠ hidden characters" badge.
 - `src/links.rs` (`md_viewer::links`) - clickable links and image
   destinations, pure and tested:
   `resolve_link` (a destination resolved against the document into a web,
@@ -312,6 +335,9 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   character ranges of the clickable text, accumulated as blocks are
   appended).
 - `tests/` - integration tests split by topic:
+  - `ci_scripts.rs` - the release pipeline: the FreeBSD package checksum
+    check of `scripts/fetch-freebsd-gtk.py` (through `python3`, skipped
+    without it) and that `release.yaml` keeps its supply-chain checks
   - `render.rs` - the renderer: one group of tests per block type
     (paragraphs, headings, lists, block quotes, code blocks, rules, tables,
     math, Mermaid) and per inline style (emphasis, strong, strikethrough,
@@ -362,6 +388,8 @@ run there; runtime verification on a real FreeBSD system is a manual step.
     so the image path (resolve, decode, render) is exercised end to end
   - `fixtures/fallbacks.md` - formulas and diagrams that fail to render and
     math in aligned table cells, for the GUI's fallback paths
+  - `hidden.rs` - the `md_viewer::hidden` helpers and that code and inline
+    code keep (copy) or write out (display) their hidden characters
   - `document_io.rs` - reading a document from disk, including failure paths,
     the window title, and the opening decisions (`Origin`, `open_target`,
     `chooser_folder`)
@@ -389,8 +417,15 @@ run there; runtime verification on a real FreeBSD system is a manual step.
 - `Cargo.toml` - package metadata (its `version` is a copy of `VERSION`),
   dependencies, the `tempfile` dev-dependency and the `cargo-deb` metadata
   (including `assets`: the binary, docs and every file in `data/`)
+- `fuzz/` - cargo-fuzz targets (see "Fuzzing"), a workspace of its own
+- `deny.toml` - the `cargo deny` configuration the release pipeline checks:
+  security advisories and yanked crates, allowed licences (AGPL-compatible),
+  crates.io only, and the networking crates of `tests/no_network.rs` banned
+  (that test checks the two lists agree)
 - `.woodpecker/release.yaml` - the Woodpecker CI workflow: on `v*` tags it
-  first checks the tag and `Cargo.toml` against `VERSION`, then builds a Debian trixie `.deb`, an Ubuntu 26.04 `.deb` and a FreeBSD `.pkg`,
+  first checks the tag and `Cargo.toml` against `VERSION`, then (step
+  `test`) runs `cargo fmt --check`, `cargo deny check` and `cargo test
+  --locked` under `xvfb-run`, then builds (all with `--locked`) a Debian trixie `.deb`, an Ubuntu 26.04 `.deb` and a FreeBSD `.pkg`,
   then publishes them to the GitHub mirror's Releases (needs a
   `github_token` secret in Woodpecker). Every package step is required and
   checks that its package contains the binary, the `.desktop` file and the
@@ -435,8 +470,11 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   line after the marker) and is indented `CODE_INDENT` px per enclosing list
   or quote. A text selection cannot run from the surrounding text into a
   card (it is a separate widget).
-- Loading is progressive: text is never shown before the graphics in it,
-  but blocks appear in document order as soon as they are complete; the
+- Loading is progressive: text is not shown before the graphics in it,
+  but blocks appear in document order as soon as they are complete (a block
+  still waiting after a second goes on the page with spinners for its
+  missing graphics, which appear when ready and may move the page below
+  them); the
   page is revealed (behind a spinner until then) once the first screen is
   full, and a header bar spinner shows until everything is on the page and
   while a zoom re-renders.
@@ -532,7 +570,7 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   covered too; headless, e.g. `Xvfb :77 & DISPLAY=:77 GDK_BACKEND=x11
   GSK_RENDERER=cairo cargo llvm-cov --tests`. With a display line coverage
   is about 94%: the library (`lib.rs`, `graphics.rs`, `links.rs`,
-  `progressive.rs`, `search.rs`, `zoom.rs`, `layout.rs`) is about 98-100%,
+  `progressive.rs`, `search.rs`, `zoom.rs`, `layout.rs`, `hidden.rs`) is about 98-100%,
   and `main.rs` is about 90%. The library's few uncovered lines are
   defensive branches that cannot be reached (no fonts installed, a `file:`
   URL with a host, parser events for extensions that are not enabled, a
@@ -640,18 +678,28 @@ Things learned the hard way; add to this list when you learn another.
   `keydown ctrl click 4 keyup ctrl` zooms in, `key ctrl+0`); combine with
   `import` screenshots. The automated tests cannot press keys, so zoom and
   the copy button are checked this way.
-- Link safety (`links::link_action`, `local_file_risk`, `link_tooltip`):
-  `http`/`https` go to the browser (a remote `.md` too: the viewer never
-  fetches), `mailto:` to the mail client, local Markdown opens in the
-  viewer, other schemes and `file://host/...` are refused with the reason
-  in the tooltip. A local non-Markdown file opens directly only if it is a
-  regular, non-executable file whose type by name and by content (GIO's
-  `content_type_guess`, the first 4 KiB read through `read_head`, which
-  does not block on a FIFO) is an image (not SVG), PDF, plain text, audio
-  or video, and GIO does not call it executable (`text/plain` itself is
-  exempt: GIO counts every text type as a possible script); otherwise
-  `DocWindow::confirm_open` shows an `adw::AlertDialog` with the reason,
-  Cancel as the default and "Open Anyway" as destructive. Every link's
+- Link safety (`links::link_action`, `local_file_risk`, `mail_risk`,
+  `web_risk`, `link_tooltip`): `http`/`https` go to the browser (a remote
+  `.md` too: the viewer never fetches), `mailto:` to the mail client, local
+  Markdown opens in the viewer, other schemes and `file://host/...` are
+  refused with the reason in the tooltip. A web link with a user name
+  before the host, or to `localhost`, a single-label name, a `.local`/
+  `.lan`/`.internal`/`.home.arpa` name or a loopback, private, link-local,
+  CGNAT (`100.64/10`), unique-local or IPv4-mapped address, and a `mailto:`
+  link with any parameter other than `to`, `cc`, `bcc`, `subject` and
+  `body` (keys percent-decoded and case-folded, so `%61ttach` is caught) or
+  a `?` hidden in its address, are `LinkAction::AskUri`. A local
+  non-Markdown file opens directly only if it is a regular, non-executable
+  file whose type by name and by content (GIO's `content_type_guess`, the
+  first 4 KiB read through `read_head`, which does not block on a FIFO) is
+  on the explicit `SAFE_TYPES` list (common image, audio and video formats,
+  PDF, plain text: whole MIME families are not trusted, they include
+  PostScript and playlists), and GIO does not call it executable
+  (`text/plain` itself is exempt: GIO counts every text type as a possible
+  script); otherwise it is `AskFile`. Both ask with
+  `DocWindow::confirm_open`, an `adw::AlertDialog` with the reason, what is
+  opened (`shown_path`/`shown_uri`, hidden characters written out), Cancel
+  as the default and "Open Anyway" as destructive. Every link's
   tooltip says what a click does. Gotcha: an `AlertDialog` heading that
   wraps makes libadwaita print "Trying to measure GtkLabel ... needs at
   least" warnings, so the heading is kept short ("Open Dangerous
@@ -749,6 +797,36 @@ Things learned the hard way; add to this list when you learn another.
   the budget counts it once.
 - `read_limited` checks the path, opens with `O_NONBLOCK` (a file swapped
   for a FIFO cannot block the open) and checks the opened file again.
+- A linked local file is looked at (`file_facts`: `stat`, GIO type
+  sniffing of its first 4 KiB) off the GUI thread, on a thread of its own
+  (`file_facts_in_background`; the result comes back through
+  `MainContext::invoke` with the callback in a `glib::thread_guard::
+  ThreadGuard`), because a file on a stalled mount can block any time.
+  Do not use `gio::spawn_blocking` for that: its thread pool is shared
+  with (and rate-limits) GIO's own I/O and the document loading, so a few
+  hung reads would stall them. Tooltips cache the result per path
+  (`Session::file_checks`, "Checking the file…" meanwhile, then
+  `trigger_tooltip_query`); a click always checks again before acting.
+- Slow graphics: once the next block has waited `progressive::STALL_MS`
+  (1 s) with all of its graphics submitted, `Session::force_stalled` puts it
+  on the page anyway (`Progress::force_next`); each missing graphic is a
+  `ScaledTexture::pending` spinner (`layout::pending_size`) with
+  `Held::Pending`, filled in by `redraw_slot` when its result arrives (or
+  `Held::Failed` with the reason, `ScaledTexture::show_failure`, sized to
+  the message). `restart_run` re-renders pending graphics, not failed ones.
+  `Pool::rescue` (called every poll) starts a worker for each one busy
+  with a single job for `STALL_MS` while jobs are queued, at most
+  `MAX_EXTRA_WORKERS` beyond the pool's own; a worker that finishes while
+  more non-stuck workers run than the pool needs stops. The pool's spawner
+  holds the `deliver` callback, so `Pool::cancel` drops it (else the
+  results channel would never close).
+- `tests/no_network.rs` searches `src/*.rs` as text for `std::net`, so the
+  sources never name it, not even for `Ipv4Addr`: `links::is_local_ipv4`
+  takes the address as octets.
+- Pango's "show ignorables" (`PangoShowFlags::IGNORABLES`) draws
+  bidirectional controls as boxes but still applies them (the text stays
+  reordered, and an override in inline code reorders the rest of the line),
+  so hidden characters in code are replaced by `<U+XXXX>` text instead.
 - `Session::budget` is the document budget as a field only so the GUI unit
   test can lower it (a real 1 GiB document would be too heavy for a test).
 - Headless GUI runs: start `Xvfb :77 &` and run with `DISPLAY=:77
@@ -840,6 +918,73 @@ Things learned the hard way; add to this list when you learn another.
   it needs its `Slot`, and skipping the path would shift every later slot off
   its job id. A network or unsupported image has no job and can stay on the
   plain wrapping-label path.
+
+- Size caps (`limit_blocks`, at the end of `render`): a table over
+  `MAX_TABLE_CELLS` (10,000) cells, tables after `MAX_DOCUMENT_CELLS`
+  (100,000), a code block over `MAX_CODE_CARD_BYTES` (1 MiB) and code
+  blocks after `MAX_CODE_CARDS` (10,000) become text in `Style::CodeBlock`
+  with a note, merged with the text blocks around them: every cell and card
+  is GTK widgets built on the GUI thread, while the text view takes a lot
+  of text in its stride.
+- Heading anchors are numbered in linear time (`links::Slugs` remembers
+  the next `-N` per base slug); trying `-1`, `-2`, ... from the start was
+  quadratic.
+- Budget for waiting graphics: a result for a block not on the page yet
+  goes through `progressive::store_waiting` with the page's bytes and the
+  other waiting results (`Session::waiting_bytes`); over the budget it is
+  stored without pixels (`without_pixels`, `has_pixels`), goes on the page
+  as a spinner of its real size with `Held::Dropped`, and is drawn by
+  `redraw_near` like any dropped graphic.
+- Diagram layout gets `merman::OperationControl::with_deadline`
+  (`graphics::DIAGRAM_DEADLINE`, 30 s); merman reports it as
+  `deadline_exceeded`, shown as "took too long to lay out".
+- Fonts: resvg's `memmap-fonts` is off, so a font file truncated by
+  another program cannot crash the viewer with SIGBUS. Without it fontdb
+  re-reads a face's whole file each time it is used, which made text and
+  diagram rendering about 10% slower; `graphics::font_setup` reads the
+  files of the text family into memory once (`preload_files`, replacing
+  their faces with `Source::Binary`), which is faster than mapping was
+  (`family_files` keeps their paths for merman's text measurement).
+- Link text naming a site (`links::shown_host`: a web address, `www.`, or
+  a domain ending in one of `SITE_SUFFIXES`; deliberately short, so
+  `setup.py` and `README.md` are not domains) is checked against where a
+  web link goes (`shown_text_risk`, `link_action_shown`): the GUI passes
+  the link's text (`Session::link_at`, `label_link_at`, a picture's alt
+  text) to `click_link_shown` and `link_tooltip_shown`. Hosts compare in
+  their `xn--` form, so a look-alike name never matches.
+- FreeBSD package checksums (`scripts/fetch-freebsd-gtk.py`,
+  `verify_sum`): the catalogue's `sum` is `<type>$<value>`; today's
+  repositories use type 2, BLAKE2b-512 of the `.pkg` file in pkg's own
+  base32 (alphabet `ybndrfg8ejkmcpqxot1uwisza345h769`, low bits first),
+  which was checked against a real package. `tests/ci_scripts.rs` runs the
+  script's functions through `python3`.
+- SVG cost check before parsing (`graphics::check_path_cost`): every `d`
+  attribute is walked with `svgtypes::PathParser`, each arc counted as
+  kurbo's `Arc::to_cubic_beziers` would split a full turn of it at usvg's
+  0.1 px tolerance (`arc_segments`, radius at least half the chord). One
+  arc over `MAX_ARC_SEGMENTS` (256) or paths over `MAX_PATH_SEGMENTS`
+  (8 million) are refused; embedded SVGs are checked the same way
+  (`nested_svg_is_cheap`, compressed ones left out). Found by fuzzing: a
+  failed allocation aborts the process, so it must never be attempted.
+- Signal handlers are installed in `main` before `app.run`, not in
+  `startup`: on a busy machine GTK's start can take over a second, and a
+  SIGTERM before the handler exists kills the process (status 143), which
+  `tests/cli.rs` saw on a loaded VM.
+- `cargo auditable build` followed by `cargo deb --no-build` keeps the
+  `.dep-v0` section in the packaged binary (cargo deb's strip leaves it).
+
+### Fuzzing
+
+`fuzz/` is a cargo-fuzz crate (its own workspace, not built by `cargo
+test`) with targets `render`, `links`, `decode_image`, `rasterize`, `math`
+and `mermaid`. It needs a nightly toolchain:
+
+```sh
+cargo +nightly fuzz run render fuzz/corpus/render -- -max_total_time=600
+```
+
+(seed `fuzz/corpus/<target>/` with a few real inputs, e.g. the repository's
+`.md` files for `render`). The corpus and crash artifacts are not committed.
 
 ### Checking graphics visually
 
