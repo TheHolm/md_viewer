@@ -337,7 +337,9 @@ run there; runtime verification on a real FreeBSD system is a manual step.
 - `tests/` - integration tests split by topic:
   - `ci_scripts.rs` - the release pipeline: the FreeBSD package checksum
     check of `scripts/fetch-freebsd-gtk.py` (through `python3`, skipped
-    without it) and that `release.yaml` keeps its supply-chain checks
+    without it), that `release.yaml` keeps its supply-chain checks, and
+    that its FreeBSD link flags are target-scoped (no step-wide
+    `RUSTFLAGS`)
   - `render.rs` - the renderer: one group of tests per block type
     (paragraphs, headings, lists, block quotes, code blocks, rules, tables,
     math, Mermaid) and per inline style (emphasis, strong, strikethrough,
@@ -972,6 +974,11 @@ Things learned the hard way; add to this list when you learn another.
   `tests/cli.rs` saw on a loaded VM.
 - `cargo auditable build` followed by `cargo deb --no-build` keeps the
   `.dep-v0` section in the packaged binary (cargo deb's strip leaves it).
+- Cross-build flags go in `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, never a plain
+  `RUSTFLAGS`: without `--target` (e.g. `cargo install` of a CI tool) cargo
+  applies `RUSTFLAGS` to host build scripts too, and the host gcc rejects
+  clang's `--target=` (the first v0.9.0 FreeBSD run failed this way).
+  `tests/ci_scripts.rs` (`cross_link_flags_stay_off_host_builds`) checks it.
 
 ### Fuzzing
 

@@ -1,6 +1,7 @@
-//! Tests of the release pipeline's helper scripts that do not need the
-//! network: the FreeBSD package checksum check of
-//! `scripts/fetch-freebsd-gtk.py`. Skipped when `python3` is not installed.
+//! Tests of the release pipeline that do not need the network: the FreeBSD
+//! package checksum check of `scripts/fetch-freebsd-gtk.py` (skipped when
+//! `python3` is not installed) and checks of `.woodpecker/release.yaml`
+//! itself (supply-chain checks, cross-link flags kept off host builds).
 
 use std::path::Path;
 use std::process::Command;
@@ -115,4 +116,31 @@ fn release_pipeline_keeps_its_checks() {
     assert_eq!(release.matches("cargo auditable build").count(), 3);
     assert!(release.contains("sha256sum *.deb *.pkg > SHA256SUMS"));
     assert!(release.contains("cargo deny check"));
+}
+
+/// The FreeBSD cross-linker flags are set for that target only
+/// (`CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS`), never as a step-wide
+/// `RUSTFLAGS`: cargo applies plain `RUSTFLAGS` to host builds too when no
+/// `--target` is given, so `cargo install` handed the clang-only
+/// `--target=x86_64-unknown-freebsd15` to the host gcc and failed (the first
+/// v0.9.0 release run).
+#[test]
+fn cross_link_flags_stay_off_host_builds() {
+    let release = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".woodpecker/release.yaml"),
+    )
+    .unwrap();
+    for line in release.lines().map(str::trim) {
+        assert!(
+            !line.starts_with("RUSTFLAGS:"),
+            "step-wide RUSTFLAGS: {line}"
+        );
+    }
+    assert!(
+        release.lines().map(str::trim).any(|line| {
+            line.starts_with("CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS:")
+                && line.contains("link-arg=--target=x86_64-unknown-freebsd15")
+        }),
+        "the FreeBSD link flags must be target-scoped"
+    );
 }
