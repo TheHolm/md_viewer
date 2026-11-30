@@ -187,17 +187,60 @@ impl RasterSettings {
 /// x-height and look too small at exactly the text size.
 pub const MATH_SCALE: f32 = 1.21;
 
-/// The system font database, loaded once (it scans every installed font).
-fn font_database() -> &'static Arc<usvg::fontdb::Database> {
-    static DATABASE: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    DATABASE.get_or_init(|| {
+/// The system font database, loaded once (it scans every installed font),
+/// and the files of the family text is drawn with (see [`pick_family`]).
+///
+/// Font files are not memory-mapped (resvg's `memmap-fonts` is off): a
+/// mapped font file truncated by another program (a package upgrade) while
+/// the viewer runs would crash it with SIGBUS. Without mapping, fontdb
+/// reads a face's file each time it is used, so the files of the family
+/// nearly all text uses are read into memory once here instead
+/// ([`preload_files`]); other faces (fallbacks for rare characters) are
+/// read when used.
+fn font_setup() -> &'static (Arc<usvg::fontdb::Database>, Vec<PathBuf>) {
+    static SETUP: OnceLock<(Arc<usvg::fontdb::Database>, Vec<PathBuf>)> = OnceLock::new();
+    SETUP.get_or_init(|| {
         let mut database = usvg::fontdb::Database::new();
         database.load_system_fonts();
+        let mut files = Vec::new();
         if let Some(family) = preferred_sans_family(&database) {
+            files = font_files(&database, &family);
+            preload_files(&mut database, &files);
             database.set_sans_serif_family(family);
         }
-        Arc::new(database)
+        (Arc::new(database), files)
     })
+}
+
+/// The system font database (see [`font_setup`]).
+fn font_database() -> &'static Arc<usvg::fontdb::Database> {
+    &font_setup().0
+}
+
+/// The files of the family text is drawn with, as found before they were
+/// read into memory (see [`font_setup`]).
+fn family_files() -> &'static [PathBuf] {
+    &font_setup().1
+}
+
+/// Replaces the faces `database` loaded from `files` with the same faces
+/// read into memory once, so using them does not read the file again. A
+/// file that cannot be read keeps its faces as they were.
+fn preload_files(database: &mut usvg::fontdb::Database, files: &[PathBuf]) {
+    for file in files {
+        let Ok(data) = std::fs::read(file) else {
+            continue;
+        };
+        let ids: Vec<usvg::fontdb::ID> = database
+            .faces()
+            .filter(|face| matches!(&face.source, usvg::fontdb::Source::File(path) if path == file))
+            .map(|face| face.id)
+            .collect();
+        for id in ids {
+            database.remove_face(id);
+        }
+        database.load_font_source(usvg::fontdb::Source::Binary(Arc::new(data)));
+    }
 }
 
 /// Picks the family that SVG text asking for `sans-serif` (or for a font
@@ -259,11 +302,20 @@ fn svg_options_for(
     let default_data = usvg::ImageHrefResolver::default_data_resolver();
     let resolver = usvg::ImageHrefResolver {
         resolve_data: Box::new(move |mime, data, options| {
-            if embedded_raster_fits(&data, max_px) {
-                default_data(mime, data, options)
-            } else {
-                None
+            if !embedded_raster_fits(&data, max_px) {
+                return None;
             }
+            if image::guess_format(&data).is_ok() {
+                return default_data(mime, data, options);
+            }
+            // Not a raster image: usvg parses it as an SVG, which may embed
+            // further SVGs; only one level is allowed, and its paths must
+            // not be too costly (a compressed SVG cannot be checked, so it
+            // is left out).
+            if !nested_svg_is_cheap(&data) {
+                return None;
+            }
+            one_nested_svg(|| default_data(mime, data, options))
         }),
         resolve_string: Box::new(move |href, options| {
             let dir = resources.as_ref()?;
@@ -318,15 +370,204 @@ fn embedded_image(
         Some(image::ImageFormat::Gif) => Some(usvg::ImageKind::GIF(data)),
         Some(image::ImageFormat::WebP) => Some(usvg::ImageKind::WEBP(data)),
         Some(_) => None,
-        None => usvg::Tree::from_data_nested(&data, options)
-            .ok()
-            .map(usvg::ImageKind::SVG),
+        None if !nested_svg_is_cheap(&data) => None,
+        None => one_nested_svg(|| {
+            usvg::Tree::from_data_nested(&data, options)
+                .ok()
+                .map(usvg::ImageKind::SVG)
+        }),
     }
 }
 
+/// The most curve segments an SVG's paths may turn into (see
+/// [`check_path_cost`]): 8 million, about 256 MB once parsed.
+pub const MAX_PATH_SEGMENTS: u64 = 8_000_000;
+
+/// The most curve segments one arc of an SVG path may turn into (see
+/// [`check_path_cost`]): an arc with a radius of about 2.5 * 10^13. Real
+/// drawings stay far below (a radius of 10^7 needs 33); larger arcs only
+/// come from crafted files, and take seconds to draw each or make tiny-skia
+/// fail an assertion (found by fuzzing).
+pub const MAX_ARC_SEGMENTS: u64 = 256;
+
+/// Fails if parsing `svg` would turn one of its arcs into more than
+/// [`MAX_ARC_SEGMENTS`] segments, or its paths into more than
+/// [`MAX_PATH_SEGMENTS`] segments. usvg converts each elliptical arc of a
+/// path into cubic curves, as many as its radius needs for 0.1 px accuracy
+/// (kurbo's `Arc::to_cubic_beziers`): an arc between points 10^60 apart in
+/// a 600-byte SVG asked for 15 GB, and failing to allocate that aborts the
+/// whole viewer. This counts the segments the same way, with the radius at
+/// least half the distance between the arc's ends (SVG enlarges a radius
+/// too small to reach), before anything is parsed for real. Text that is
+/// not well-formed XML is left to usvg, which refuses it.
+pub fn check_path_cost(svg: &str) -> Result<(), String> {
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Ok(document) = usvg::roxmltree::Document::parse_with_options(svg, options) else {
+        return Ok(());
+    };
+    let mut total: u64 = 0;
+    for node in document.descendants().filter(|node| node.is_element()) {
+        if let Some(data) = node.attribute("d") {
+            let (segments, largest_arc) = path_segments(data);
+            if largest_arc > MAX_ARC_SEGMENTS {
+                return Err("SVG path has an arc too large to draw".to_string());
+            }
+            total = total.saturating_add(segments);
+            if total > MAX_PATH_SEGMENTS {
+                return Err(format!(
+                    "SVG paths too complex (over {MAX_PATH_SEGMENTS} segments)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How many segments the SVG path `data` becomes once parsed (see
+/// [`check_path_cost`]), counting a full turn for every arc, and the most
+/// any one arc becomes.
+fn path_segments(data: &str) -> (u64, u64) {
+    use svgtypes::PathSegment::*;
+    let (mut x, mut y) = (0.0_f64, 0.0_f64);
+    let (mut start_x, mut start_y) = (0.0_f64, 0.0_f64);
+    let mut count: u64 = 0;
+    let mut largest_arc: u64 = 0;
+    for segment in svgtypes::PathParser::from(data) {
+        let Ok(segment) = segment else {
+            break;
+        };
+        let to = |abs: bool, to_x: f64, to_y: f64| {
+            if abs {
+                (to_x, to_y)
+            } else {
+                (x + to_x, y + to_y)
+            }
+        };
+        let (next_x, next_y) = match segment {
+            MoveTo {
+                abs,
+                x: to_x,
+                y: to_y,
+            } => {
+                let next = to(abs, to_x, to_y);
+                (start_x, start_y) = next;
+                next
+            }
+            LineTo {
+                abs,
+                x: to_x,
+                y: to_y,
+            }
+            | CurveTo {
+                abs,
+                x: to_x,
+                y: to_y,
+                ..
+            }
+            | SmoothCurveTo {
+                abs,
+                x: to_x,
+                y: to_y,
+                ..
+            }
+            | Quadratic {
+                abs,
+                x: to_x,
+                y: to_y,
+                ..
+            }
+            | SmoothQuadratic {
+                abs,
+                x: to_x,
+                y: to_y,
+            } => to(abs, to_x, to_y),
+            HorizontalLineTo { abs, x: to_x } => (if abs { to_x } else { x + to_x }, y),
+            VerticalLineTo { abs, y: to_y } => (x, if abs { to_y } else { y + to_y }),
+            EllipticalArc {
+                abs,
+                rx,
+                ry,
+                x: to_x,
+                y: to_y,
+                ..
+            } => {
+                let next = to(abs, to_x, to_y);
+                let chord = ((next.0 - x).powi(2) + (next.1 - y).powi(2)).sqrt();
+                let radius = rx.abs().max(ry.abs()).max(chord / 2.0);
+                let arc = arc_segments(radius);
+                largest_arc = largest_arc.max(arc);
+                count = count.saturating_add(arc);
+                next
+            }
+            ClosePath { .. } => (start_x, start_y),
+        };
+        (x, y) = (next_x, next_y);
+        count = count.saturating_add(1);
+    }
+    (count, largest_arc)
+}
+
+/// How many cubic curves a full turn of an arc of `radius` becomes at
+/// usvg's 0.1 px tolerance (kurbo's formula); a radius that is not a finite
+/// number counts as too many.
+fn arc_segments(radius: f64) -> u64 {
+    if !radius.is_finite() {
+        return u64::MAX;
+    }
+    let n = (1.1163 * radius / 0.1).powf(1.0 / 6.0).max(4.0).ceil();
+    // Float to integer casts saturate.
+    n as u64
+}
+
+/// True if the SVG `data` embedded in another SVG is plain text whose
+/// paths pass [`check_path_cost`]; a compressed (`svgz`) one cannot be
+/// checked without unpacking it, so it is not.
+fn nested_svg_is_cheap(data: &[u8]) -> bool {
+    std::str::from_utf8(data).is_ok_and(|svg| check_path_cost(svg).is_ok())
+}
+
+thread_local! {
+    /// True while an SVG embedded in another SVG is being parsed on this
+    /// thread (see [`one_nested_svg`]).
+    static IN_NESTED_SVG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Parses an SVG embedded in another SVG with `parse`, unless this is
+/// already happening on this thread, in which case it is left out (`None`).
+/// usvg parses embedded SVGs recursively, with no limit on how deeply
+/// `data:` SVGs nest inside each other; a crafted image nesting them deeply
+/// could overflow the worker's stack, which aborts the whole viewer (a stack
+/// overflow is not a panic, so it cannot be caught). One level is enough for
+/// real SVGs.
+fn one_nested_svg(parse: impl FnOnce() -> Option<usvg::ImageKind>) -> Option<usvg::ImageKind> {
+    if IN_NESTED_SVG.with(|nested| nested.replace(true)) {
+        return None;
+    }
+    /// Clears the flag however `parse` ends (a panic is caught higher up,
+    /// and the thread goes on rendering).
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_NESTED_SVG.with(|nested| nested.set(false));
+        }
+    }
+    let _reset = Reset;
+    parse()
+}
+
+/// The most pixels a raster image embedded in an SVG may have (its header
+/// is checked before resvg decodes it): 64 megapixels, 256 MiB decoded.
+/// The side limit alone would let a square image of 19,200 px a side
+/// through, almost 1.5 GiB once decoded.
+pub const EMBEDDED_MAX_PIXELS: u64 = 64 * 1024 * 1024;
+
 /// False if `bytes` are a raster image whose header gives a size over
-/// `max_px` (or no readable size at all); true for anything else (an SVG,
-/// which has no pixels of its own to decode).
+/// `max_px` on either side or more than [`EMBEDDED_MAX_PIXELS`] (or no
+/// readable size at all); true for anything else (an SVG, which has no
+/// pixels of its own to decode).
 fn embedded_raster_fits(bytes: &[u8], max_px: [u32; 2]) -> bool {
     if image::guess_format(bytes).is_err() {
         return true;
@@ -334,7 +575,10 @@ fn embedded_raster_fits(bytes: &[u8], max_px: [u32; 2]) -> bool {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
     match reader.ok().and_then(|reader| reader.into_dimensions().ok()) {
         Some((width, height)) => {
-            width <= max_px[0].max(max_px[1]) && height <= max_px[0].max(max_px[1])
+            let side = max_px[0].max(max_px[1]);
+            width <= side
+                && height <= side
+                && u64::from(width) * u64::from(height) <= EMBEDDED_MAX_PIXELS
         }
         None => false,
     }
@@ -366,6 +610,7 @@ fn rasterize_within(
     max_px: [u32; 2],
     resources: Option<&Path>,
 ) -> Rendered {
+    check_path_cost(svg)?;
     let options = svg_options_for(font_px, resources, max_px);
     let tree = usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
     let size = tree.size();
@@ -517,7 +762,6 @@ fn font_files(database: &usvg::fontdb::Database, family: &str) -> Vec<PathBuf> {
         }
         let path = match &face.source {
             usvg::fontdb::Source::File(path) => path,
-            usvg::fontdb::Source::SharedFile(path, _) => path,
             usvg::fontdb::Source::Binary(_) => continue,
         };
         if !files.contains(path) {
@@ -534,11 +778,7 @@ fn font_files(database: &usvg::fontdb::Database, family: &str) -> Vec<PathBuf> {
 fn native_fonts() -> Option<&'static merman::svg::export::NativeFontContext> {
     static CONTEXT: OnceLock<Option<merman::svg::export::NativeFontContext>> = OnceLock::new();
     CONTEXT
-        .get_or_init(|| {
-            let database = font_database();
-            let family = preferred_sans_family(database)?;
-            load_native_fonts(&font_files(database, &family))
-        })
+        .get_or_init(|| load_native_fonts(family_files()))
         .as_ref()
 }
 
@@ -575,14 +815,32 @@ fn svg_environment(
 /// HTML, and label boxes are sized by measuring the text with the font it
 /// will be drawn in. Fails with the parser's message on invalid source.
 pub fn mermaid_svg(source: &str) -> Result<String, String> {
-    mermaid_svg_with(source, native_fonts())
+    mermaid_svg_within(source, native_fonts(), DIAGRAM_DEADLINE)
 }
+
+/// How long laying out one diagram may take before it is given up (shown
+/// as its source with the reason). merman's own limits bound the size of
+/// what it parses; a crafted diagram within them could still take very
+/// long, and a worker busy with it renders nothing else. Generous: a large
+/// real flowchart takes seconds on a slow machine.
+pub const DIAGRAM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// [`mermaid_svg`] with text measured by `fonts` (`None`: merman's
 /// built-in estimates).
+#[cfg(test)]
 fn mermaid_svg_with(
     source: &str,
     fonts: Option<&merman::svg::export::NativeFontContext>,
+) -> Result<String, String> {
+    mermaid_svg_within(source, fonts, DIAGRAM_DEADLINE)
+}
+
+/// [`mermaid_svg`] with text measured by `fonts`, given up after
+/// `deadline`.
+fn mermaid_svg_within(
+    source: &str,
+    fonts: Option<&merman::svg::export::NativeFontContext>,
+    deadline: std::time::Duration,
 ) -> Result<String, String> {
     use merman::svg::SvgPipeline;
     use merman::{OperationControl, RenderOutput, RenderRequest, Renderer, SvgRequest};
@@ -591,9 +849,14 @@ fn mermaid_svg_with(
         pipeline: Some(SvgPipeline::resvg_safe()),
         ..SvgRequest::default()
     };
-    match Renderer::new().render(RenderRequest::svg(source, OperationControl::new(), request)) {
+    let control = OperationControl::new().with_deadline(deadline);
+    match Renderer::new().render(RenderRequest::svg(source, control, request)) {
         Ok(RenderOutput::Svg(Some(svg))) => Ok(svg.svg().to_string()),
         Ok(_) => Err("no Mermaid diagram found".to_string()),
+        Err(error) if error.to_string().contains("deadline_exceeded") => Err(format!(
+            "took too long to lay out (limit {} s)",
+            deadline.as_secs()
+        )),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -1221,7 +1484,9 @@ mod tests {
     }
 
     /// `font_files` lists each file of a family once and skips faces that
-    /// were not loaded from a file; an unknown family has none.
+    /// were not loaded from a file; an unknown family has none. The text
+    /// family's files are read into memory once (no face of it still
+    /// refers to a file), keeping its faces.
     #[test]
     fn font_files_of_family() {
         let database = font_database();
@@ -1229,8 +1494,17 @@ mod tests {
         let Some(family) = preferred_sans_family(database) else {
             return; // no fonts installed at all
         };
-        let files = font_files(database, &family);
+        assert!(font_files(database, &family).is_empty(), "preloaded");
+        let files = family_files().to_vec();
         assert!(!files.is_empty(), "{family}");
+        let faces = |db: &usvg::fontdb::Database| {
+            db.faces()
+                .filter(|face| face.families.iter().any(|(name, _)| *name == family))
+                .count()
+        };
+        let mut fresh = usvg::fontdb::Database::new();
+        fresh.load_system_fonts();
+        assert_eq!(faces(database), faces(&fresh));
         let mut unique = files.clone();
         unique.dedup();
         assert_eq!(unique.len(), files.len());
@@ -1248,6 +1522,35 @@ mod tests {
         assert!(load_native_fonts(&[PathBuf::from("/nonexistent/font.ttf")]).is_none());
         let svg = mermaid_svg_with("graph TD; A-->B", None).unwrap();
         assert!(svg.contains("<svg"));
+    }
+
+    /// An arc's segment count follows kurbo's formula: at least four for a
+    /// full turn, growing with the sixth root of the radius; a radius that
+    /// is not a number counts as too many.
+    #[test]
+    fn arc_segment_counts() {
+        assert_eq!(arc_segments(1.0), 4);
+        assert_eq!(arc_segments(1e8), 33);
+        assert_eq!(arc_segments(f64::INFINITY), u64::MAX);
+        assert_eq!(arc_segments(f64::NAN), u64::MAX);
+        assert_eq!(path_segments("M0 0L1 1H2V3Z"), (5, 0));
+        assert_eq!(path_segments("M0 0A1 1 0 0 1 2 0"), (2 + 4, 4));
+        assert_eq!(path_segments("M0 0L1 1 garbage"), (2, 0));
+        assert!(arc_segments(2e13) <= MAX_ARC_SEGMENTS);
+        assert!(arc_segments(1e14) > MAX_ARC_SEGMENTS);
+    }
+
+    /// A diagram that takes longer than its deadline is given up with an
+    /// error (here a deadline that has already passed), instead of keeping
+    /// a worker busy.
+    #[test]
+    fn diagram_deadline_gives_up() {
+        let source: String = std::iter::once("graph TD\n".to_string())
+            .chain((0..30).map(|i| format!("N{i} --> N{}\n", i + 1)))
+            .collect();
+        let error = mermaid_svg_within(&source, None, std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(error, "took too long to lay out (limit 0 s)");
+        assert!(mermaid_svg_within(&source, None, DIAGRAM_DEADLINE).is_ok());
     }
 
     /// Every diagram label's box (a nested `<svg>` that clips its content)

@@ -36,9 +36,12 @@ Raise them only when every target platform ships the newer version.
   with its own bundled math font
 - `merman` (features `svg`, `all-diagrams`) - Mermaid diagrams to SVG, pure
   Rust; used through its resvg-safe pipeline (labels as SVG text)
-- `resvg` (features `text`, `system-fonts`, `memmap-fonts`,
-  `raster-images`) - rasterizes every SVG; SVG text uses the system fonts,
-  and raster images embedded in an SVG are decoded too
+- `resvg` (features `text`, `system-fonts`, `raster-images`; not
+  `memmap-fonts`, see "Fonts" under "Gotchas and techniques") - rasterizes
+  every SVG; SVG text uses the system fonts, and raster images embedded in
+  an SVG are decoded too
+- `rustix` (`fs` only) - `fstatfs` without unsafe code, to refuse files on
+  kernel file systems
 - `image` (default features off; `png`, `jpeg`, `gif`, `webp`) - decodes
   local image files for `![alt](path)`, pure Rust. Animated GIFs show only
   their first frame; `.svg` image files are rasterized with the resvg path
@@ -229,13 +232,20 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   `image::Limits` as a backstop, so a decompression bomb costs nothing.
   Files are read through `md_viewer::read_limited`: regular files only
   (checked before opening, so a FIFO cannot block and `/dev/zero` cannot
-  fill memory) and at most `MAX_FILE_BYTES` (512 MiB). This covers the
+  fill memory), not on a kernel file system (`kernel_file_system`: proc,
+  sysfs, debugfs, ... on Linux by magic number, procfs/devfs/fdescfs/
+  linprocfs/linsysfs on FreeBSD by name, checked on the opened file) and at
+  most `MAX_FILE_BYTES` (64 MiB). This covers the
   document, image files and the files an SVG file's `<image href>` names;
   those resolve against the SVG's folder (`svg_options_for`, a custom
   usvg `ImageHrefResolver`), and formulas and diagrams cannot refer to files
   at all. Raster images embedded in an SVG (files or `data:` URLs) are
-  checked from their header against the size limit before resvg decodes
-  them.
+  checked from their header against the size limit and
+  `EMBEDDED_MAX_PIXELS` (64 Mpx) before resvg decodes them, and an SVG
+  embedded in an embedded SVG is left out (`one_nested_svg`, a thread-local
+  flag): usvg parses embedded SVGs recursively with no depth limit, and a
+  stack overflow aborts the process. Render workers run with
+  `progressive::WORKER_STACK_BYTES` (16 MiB) of stack for the same reason.
 - Memory: `Image::pixels` is an `Arc<Vec<u8>>` shared by the cache, the
   document and the GTK texture (`SharedPixels`, `glib::Bytes::from_owned`,
   no copy); a block's results are cleared from the parsed document once it
@@ -325,6 +335,9 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   character ranges of the clickable text, accumulated as blocks are
   appended).
 - `tests/` - integration tests split by topic:
+  - `ci_scripts.rs` - the release pipeline: the FreeBSD package checksum
+    check of `scripts/fetch-freebsd-gtk.py` (through `python3`, skipped
+    without it) and that `release.yaml` keeps its supply-chain checks
   - `render.rs` - the renderer: one group of tests per block type
     (paragraphs, headings, lists, block quotes, code blocks, rules, tables,
     math, Mermaid) and per inline style (emphasis, strong, strikethrough,
@@ -404,6 +417,7 @@ run there; runtime verification on a real FreeBSD system is a manual step.
 - `Cargo.toml` - package metadata (its `version` is a copy of `VERSION`),
   dependencies, the `tempfile` dev-dependency and the `cargo-deb` metadata
   (including `assets`: the binary, docs and every file in `data/`)
+- `fuzz/` - cargo-fuzz targets (see "Fuzzing"), a workspace of its own
 - `deny.toml` - the `cargo deny` configuration the release pipeline checks:
   security advisories and yanked crates, allowed licences (AGPL-compatible),
   crates.io only, and the networking crates of `tests/no_network.rs` banned
@@ -904,6 +918,73 @@ Things learned the hard way; add to this list when you learn another.
   it needs its `Slot`, and skipping the path would shift every later slot off
   its job id. A network or unsupported image has no job and can stay on the
   plain wrapping-label path.
+
+- Size caps (`limit_blocks`, at the end of `render`): a table over
+  `MAX_TABLE_CELLS` (10,000) cells, tables after `MAX_DOCUMENT_CELLS`
+  (100,000), a code block over `MAX_CODE_CARD_BYTES` (1 MiB) and code
+  blocks after `MAX_CODE_CARDS` (10,000) become text in `Style::CodeBlock`
+  with a note, merged with the text blocks around them: every cell and card
+  is GTK widgets built on the GUI thread, while the text view takes a lot
+  of text in its stride.
+- Heading anchors are numbered in linear time (`links::Slugs` remembers
+  the next `-N` per base slug); trying `-1`, `-2`, ... from the start was
+  quadratic.
+- Budget for waiting graphics: a result for a block not on the page yet
+  goes through `progressive::store_waiting` with the page's bytes and the
+  other waiting results (`Session::waiting_bytes`); over the budget it is
+  stored without pixels (`without_pixels`, `has_pixels`), goes on the page
+  as a spinner of its real size with `Held::Dropped`, and is drawn by
+  `redraw_near` like any dropped graphic.
+- Diagram layout gets `merman::OperationControl::with_deadline`
+  (`graphics::DIAGRAM_DEADLINE`, 30 s); merman reports it as
+  `deadline_exceeded`, shown as "took too long to lay out".
+- Fonts: resvg's `memmap-fonts` is off, so a font file truncated by
+  another program cannot crash the viewer with SIGBUS. Without it fontdb
+  re-reads a face's whole file each time it is used, which made text and
+  diagram rendering about 10% slower; `graphics::font_setup` reads the
+  files of the text family into memory once (`preload_files`, replacing
+  their faces with `Source::Binary`), which is faster than mapping was
+  (`family_files` keeps their paths for merman's text measurement).
+- Link text naming a site (`links::shown_host`: a web address, `www.`, or
+  a domain ending in one of `SITE_SUFFIXES`; deliberately short, so
+  `setup.py` and `README.md` are not domains) is checked against where a
+  web link goes (`shown_text_risk`, `link_action_shown`): the GUI passes
+  the link's text (`Session::link_at`, `label_link_at`, a picture's alt
+  text) to `click_link_shown` and `link_tooltip_shown`. Hosts compare in
+  their `xn--` form, so a look-alike name never matches.
+- FreeBSD package checksums (`scripts/fetch-freebsd-gtk.py`,
+  `verify_sum`): the catalogue's `sum` is `<type>$<value>`; today's
+  repositories use type 2, BLAKE2b-512 of the `.pkg` file in pkg's own
+  base32 (alphabet `ybndrfg8ejkmcpqxot1uwisza345h769`, low bits first),
+  which was checked against a real package. `tests/ci_scripts.rs` runs the
+  script's functions through `python3`.
+- SVG cost check before parsing (`graphics::check_path_cost`): every `d`
+  attribute is walked with `svgtypes::PathParser`, each arc counted as
+  kurbo's `Arc::to_cubic_beziers` would split a full turn of it at usvg's
+  0.1 px tolerance (`arc_segments`, radius at least half the chord). One
+  arc over `MAX_ARC_SEGMENTS` (256) or paths over `MAX_PATH_SEGMENTS`
+  (8 million) are refused; embedded SVGs are checked the same way
+  (`nested_svg_is_cheap`, compressed ones left out). Found by fuzzing: a
+  failed allocation aborts the process, so it must never be attempted.
+- Signal handlers are installed in `main` before `app.run`, not in
+  `startup`: on a busy machine GTK's start can take over a second, and a
+  SIGTERM before the handler exists kills the process (status 143), which
+  `tests/cli.rs` saw on a loaded VM.
+- `cargo auditable build` followed by `cargo deb --no-build` keeps the
+  `.dep-v0` section in the packaged binary (cargo deb's strip leaves it).
+
+### Fuzzing
+
+`fuzz/` is a cargo-fuzz crate (its own workspace, not built by `cargo
+test`) with targets `render`, `links`, `decode_image`, `rasterize`, `math`
+and `mermaid`. It needs a nightly toolchain:
+
+```sh
+cargo +nightly fuzz run render fuzz/corpus/render -- -max_total_time=600
+```
+
+(seed `fuzz/corpus/<target>/` with a few real inputs, e.g. the repository's
+`.md` files for `render`). The corpus and crash artifacts are not committed.
 
 ### Checking graphics visually
 

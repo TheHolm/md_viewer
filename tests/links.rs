@@ -898,3 +898,125 @@ fn heading_blocks_maps_anchors_to_blocks() {
     assert_eq!(anchors.lookup("missing"), None);
     assert_eq!(heading_blocks(&[]).lookup("intro"), None);
 }
+
+/// Many headings with the same text are numbered in order, quickly (the
+/// numbering used to be quadratic), and a heading whose text already ends
+/// in a number does not clash with the generated suffixes.
+#[test]
+fn many_identical_headings_are_numbered_quickly() {
+    let mut anchors = Anchors::default();
+    let start = std::time::Instant::now();
+    for i in 0..100_000 {
+        let anchor = anchors.register("a", i).unwrap();
+        if i == 0 {
+            assert_eq!(anchor, "a");
+        } else {
+            assert_eq!(anchor, format!("a-{i}"));
+        }
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    let mut anchors = Anchors::default();
+    assert_eq!(anchors.register("b", 0).as_deref(), Some("b"));
+    assert_eq!(anchors.register("b-1", 1).as_deref(), Some("b-1"));
+    assert_eq!(anchors.register("b", 2).as_deref(), Some("b-2"));
+    assert_eq!(anchors.register("b", 3).as_deref(), Some("b-3"));
+    assert_eq!(anchors.lookup("b-2"), Some(2));
+}
+
+/// Link text names a site when it is a web address, starts with `www.` or
+/// ends in a common domain; file names and ordinary words do not.
+#[test]
+fn shown_hosts() {
+    use md_viewer::links::shown_host;
+    for (text, host) in [
+        ("https://bank.example/login", "bank.example"),
+        ("http://WWW.Bank.Example", "bank.example"),
+        ("www.bank.org", "bank.org"),
+        ("bank.com", "bank.com"),
+        ("<https://bank.io>", "bank.io"),
+        ("paypal.com/signin", "paypal.com"),
+        ("bаnk.com", "xn--bnk-6cd.com"),
+    ] {
+        assert_eq!(shown_host(text).as_deref(), Some(host), "{text}");
+    }
+    for text in [
+        "click here",
+        "README.md",
+        "setup.py",
+        "v1.2.3",
+        "a@b.com",
+        "",
+        "see bank.com now",
+    ] {
+        assert_eq!(shown_host(text), None, "{text}");
+    }
+}
+
+/// A web link whose text names another site than the one it opens asks
+/// first, saying both; the same site, a subdomain of it or `www.` does not,
+/// and neither does text that names no site.
+#[test]
+fn link_text_naming_another_site_asks() {
+    use md_viewer::links::{link_action_shown, shown_text_risk};
+    assert_eq!(
+        shown_text_risk("https://bank.example", "https://evil.example/login").as_deref(),
+        Some("its text shows bank.example but it opens evil.example")
+    );
+    assert!(shown_text_risk("bank.com", "https://bank.com.evil.example/").is_some());
+    // A look-alike name is shown in its xn-- form, so it can't pass for the
+    // real one.
+    assert_eq!(
+        shown_text_risk("bank.com", "https://bаnk.com/").as_deref(),
+        Some("its text shows bank.com but it opens xn--bnk-6cd.com")
+    );
+    for (text, url) in [
+        ("bank.com", "https://bank.com/x"),
+        ("bank.com", "https://www.bank.com/"),
+        ("www.bank.com", "https://bank.com/"),
+        ("bank.com", "https://login.bank.com/"),
+        ("Bank", "https://evil.example/"),
+        ("", "https://evil.example/"),
+    ] {
+        assert_eq!(shown_text_risk(text, url), None, "{text} {url}");
+    }
+    let none = |_: &Path| -> Option<FileFacts> { None };
+    let resolve = |dest| resolve_link(base(), dest);
+    assert!(matches!(
+        link_action_shown(resolve("https://evil.example/"), "https://bank.example", none),
+        LinkAction::AskUri(url, reason) if url == "https://evil.example/" && reason.contains("bank.example")
+    ));
+    assert_eq!(
+        link_action_shown(resolve("https://bank.example/"), "bank.example", none),
+        LinkAction::Browse("https://bank.example/".to_string())
+    );
+    // Other risks keep their own reason; non-web links are unaffected.
+    assert!(matches!(
+        link_action_shown(resolve("http://192.168.1.1/"), "bank.com", none),
+        LinkAction::AskUri(_, reason) if reason.contains("local network")
+    ));
+    assert_eq!(
+        link_action_shown(resolve("#intro"), "bank.com", none),
+        LinkAction::Anchor("intro".to_string())
+    );
+}
+
+/// International domain names are shown in their `xn--` form in tooltips,
+/// so a look-alike (a Cyrillic "а" in "bank") cannot pass for the real
+/// name.
+#[test]
+fn tooltips_show_look_alike_domains_as_punycode() {
+    let url = match resolve_link(base(), "https://bаnk.com/login") {
+        Resolved::Web(url) => url,
+        other => panic!("a web link: {other:?}"),
+    };
+    let tooltip = link_tooltip("x", &LinkAction::Browse(url));
+    assert!(
+        tooltip.starts_with("Open xn--bnk-6cd.com in the browser"),
+        "{tooltip}"
+    );
+    assert!(!tooltip.contains('а'));
+}

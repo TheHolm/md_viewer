@@ -36,37 +36,39 @@ Background on the rendering crates is in `NOTES.md`.
   as a zombie) until the file system answers or is unmounted: the kernel
   waits for the file system's answer to a request it has already sent.
 
-### Found by the 0.9.0 security review, not fixed yet
+### Left from the security reviews
 
-- A crafted SVG image nesting `data:` SVG images inside each other many
-  levels deep could overflow a render worker's stack (2 MiB, the default),
-  which aborts the whole viewer (a stack overflow is not a panic, so it is
-  not caught). Not reproduced; usvg limits each tree to 1024 levels but not
-  the nesting of images.
-- Registering heading anchors takes time quadratic in the number of
-  identical headings (`Anchors::register_unique` tries `-1`, `-2`, ... one
-  by one), partly on the GUI thread: about 100,000 copies of `# a` freeze
-  the window for minutes.
-- Tables, code blocks and text have no size limits of their own: every
-  table cell is a `GtkLabel` and a code block is one label, built on the GUI
-  thread, so a document with a million cells or a code block of several
-  megabytes freezes the window (documents may be up to 512 MiB).
-- Graphics rendered for a block not on the page yet are not counted against
-  the document's memory budget, only those on the page; many large images
-  in one paragraph can together need far more than the budget.
-- Raster images embedded in an SVG are limited per side (the size limit),
-  not by area, so each can still decode to over a gigabyte.
-- Rendering has no time limit: a cancelled job keeps running until it
-  finishes, so zooming repeatedly over a slow diagram piles up worker
-  threads (merman's own work budget bounds each diagram).
-- A file under `/proc` reports size 0 but can read without end
-  (`/proc/self/pagemap`): an image or SVG reference to one is read up to
-  `MAX_FILE_BYTES` (512 MiB) before it is refused.
-- System fonts are memory-mapped (`resvg`'s `memmap-fonts`): a font file
-  truncated while the viewer runs crashes it (SIGBUS).
+- Rendering a formula or an SVG has no time limit (diagram layout has
+  `graphics::DIAGRAM_DEADLINE`), and a cancelled job keeps running until it
+  finishes: zooming repeatedly over a slow graphic piles up busy worker
+  threads until they finish. Each graphic's size is limited, which bounds
+  most of the work, but SVG filters (a large blur) can still take seconds.
 - Hidden characters are only written out in code, names and destinations:
   a bidirectional control in ordinary text (a paragraph, a link's text, a
-  table cell) still reorders what is shown.
+  table cell) still reorders what is shown. (Accepted: it changes how text
+  looks, not what a click does; link text that names a site is checked
+  against where the link goes.)
+- The release pipeline's container images are referred to by tag, not by
+  digest, and the FreeBSD package catalogue (`packagesite.pkg`) is trusted
+  as fetched over HTTPS, without checking its signature; each package is
+  checked against the catalogue's checksum.
+- `SHA256SUMS` is not signed, so it only catches corrupted downloads, not
+  a tampered release.
+- tiny-skia 0.12 panics on some paths with extreme coordinates
+  (`assertion failed: edges[curr_idx].last_y >= curr_y` in `scan/path.rs`,
+  an `unwrap` on `None` in `alpha_runs.rs`), found by fuzzing the SVG
+  rasterizer. The panic is caught around each renderer, so such a graphic
+  shows "renderer failed"; it is an upstream bug. (Arcs large enough to
+  cause it are refused before parsing, see `MAX_ARC_SEGMENTS`; other huge
+  coordinates still reach it.)
+- Two font crates resvg depends on are marked unmaintained by RustSec
+  (`rustybuzz`, RUSTSEC-2026-0206; `ttf-parser`, RUSTSEC-2026-0192), with no
+  maintained release to move to yet; `cargo audit bin` reports them as
+  warnings and `deny.toml` does not fail a release on them. They parse font
+  files from the system, not from documents.
+- Text on the page has no size limit of its own beyond the document's
+  (64 MiB): a document of that much plain text is slow to lay out.
+
 - After a zoom, re-rendered pictures can differ from the stretched ones by
   a pixel or so (rounding), so the page may shift very slightly while the
   sharp pictures arrive; the line at the top of the window is held in

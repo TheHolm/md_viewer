@@ -123,6 +123,19 @@ page:
 All three are built for every release; the FreeBSD package is cross-compiled
 on Linux against FreeBSD 15 packages.
 
+Each release also has a `SHA256SUMS` file. To check a download, put it next
+to the package and run (on Linux and FreeBSD alike):
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+This catches a corrupted or truncated download. It is not a signature: the
+file comes from the same release page as the packages. The binaries also
+carry their dependency list (built with `cargo auditable`), so
+`cargo audit bin /usr/bin/md_viewer` can check an installed copy for
+dependencies with known security advisories.
+
 # Compiling
 
 Needs Rust 1.98 or newer and the development files of GTK 4.18 and

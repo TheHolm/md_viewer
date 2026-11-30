@@ -309,6 +309,85 @@ fn is_local_ipv4(octets: [u8; 4]) -> bool {
     }
 }
 
+/// Top-level domains common enough that link text ending in one (after a
+/// dot) is taken as naming a site, as in `[bank.example.com](...)`. Text
+/// that starts with `http://`, `https://` or `www.` always names one. Kept
+/// short on purpose: file names such as `setup.py` or `README.md` (both
+/// country domains too) must not count.
+const SITE_SUFFIXES: &[&str] = &[
+    "com", "net", "org", "info", "biz", "io", "dev", "app", "gov", "edu", "mil", "int", "co", "me",
+    "ai", "uk", "de", "fr", "ru", "cn", "jp", "au", "ca", "nl", "eu", "ch", "se", "no", "es", "it",
+    "pl", "br", "in", "us", "tv", "xyz", "example",
+];
+
+/// The host that link text `shown` names, if the text is a web address or
+/// a domain name (see [`SITE_SUFFIXES`]): lower-case, international names
+/// in their `xn--` form, a leading `www.` removed. `None` for ordinary text.
+pub fn shown_host(shown: &str) -> Option<String> {
+    let text = shown.trim().trim_start_matches('<').trim_end_matches('>');
+    if text.is_empty() || text.chars().any(char::is_whitespace) || text.contains('@') {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let with_scheme = lower.starts_with("http://") || lower.starts_with("https://");
+    let candidate = if with_scheme {
+        text.to_string()
+    } else {
+        let host_part = lower.split(['/', '?', '#', ':']).next().unwrap_or("");
+        let suffix = host_part.rsplit('.').next().unwrap_or("");
+        let named = host_part.contains('.')
+            && (host_part.starts_with("www.") || SITE_SUFFIXES.contains(&suffix));
+        if !named {
+            return None;
+        }
+        format!("https://{text}")
+    };
+    let host = Url::parse(&candidate).ok()?.host_str()?.to_string();
+    Some(strip_www(&host).to_string())
+}
+
+/// `host` without a leading `www.`.
+fn strip_www(host: &str) -> &str {
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+/// Why the web link `url`, whose text reads `shown`, is potentially
+/// misleading: the text names a site (see [`shown_host`]) other than the
+/// one the link opens, as in `[https://bank.example](https://evil.example)`.
+/// A subdomain of the named site counts as the same site, and so does the
+/// named site's own `www.`.
+pub fn shown_text_risk(shown: &str, url: &str) -> Option<String> {
+    let named = shown_host(shown)?;
+    let real = Url::parse(url).ok()?.host_str()?.to_string();
+    let real = strip_www(&real);
+    if real == named || real.ends_with(&format!(".{named}")) {
+        return None;
+    }
+    Some(format!(
+        "its text shows {} but it opens {}",
+        crate::hidden::display_safe(&named),
+        crate::hidden::display_safe(real)
+    ))
+}
+
+/// [`link_action`] for a link whose text reads `shown`: a web link whose
+/// text names another site than the one it opens ([`shown_text_risk`])
+/// asks first too.
+pub fn link_action_shown(
+    resolved: Resolved,
+    shown: &str,
+    facts: impl FnOnce(&Path) -> Option<FileFacts>,
+) -> LinkAction {
+    if let Resolved::Web(url) = &resolved {
+        if web_risk(url).is_none() {
+            if let Some(reason) = shown_text_risk(shown, url) {
+                return LinkAction::AskUri(url.clone(), reason);
+            }
+        }
+    }
+    link_action(resolved, facts)
+}
+
 /// What clicking a link does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkAction {
@@ -639,23 +718,42 @@ fn heading_level(styles: &[Style]) -> Option<u8> {
 /// to scroll to (the GUI uses the heading's first buffer character).
 #[derive(Debug, Default)]
 pub struct Anchors {
-    offsets: HashMap<String, i32>,
-    github: HashMap<String, i32>,
+    offsets: Slugs,
+    github: Slugs,
+}
+
+/// Registered anchors and, per base slug, the next `-N` suffix to try, so
+/// many headings with the same text are numbered in linear time (trying
+/// `-1`, `-2`, ... from the start each time is quadratic, and a document
+/// of 100,000 identical headings would take minutes). Anchors are never
+/// removed, so a suffix found taken stays taken and need not be tried
+/// again.
+#[derive(Debug, Default)]
+struct Slugs {
+    /// Each anchor and its offset.
+    taken: HashMap<String, i32>,
+    /// Per base slug, the next suffix to try.
+    next: HashMap<String, usize>,
 }
 
 /// Adds `base` (with the first free `-N` suffix if it is taken) to `map`
 /// for `offset`, returning the anchor it got, or `None` for an empty base.
-fn register_unique(map: &mut HashMap<String, i32>, base: String, offset: i32) -> Option<String> {
+fn register_unique(map: &mut Slugs, base: String, offset: i32) -> Option<String> {
     if base.is_empty() {
         return None;
     }
     let mut slug = base.clone();
-    let mut n = 1;
-    while map.contains_key(&slug) {
-        slug = format!("{base}-{n}");
-        n += 1;
+    if map.taken.contains_key(&slug) {
+        let n = map.next.entry(base.clone()).or_insert(1);
+        loop {
+            slug = format!("{base}-{n}");
+            *n += 1;
+            if !map.taken.contains_key(&slug) {
+                break;
+            }
+        }
     }
-    map.insert(slug.clone(), offset);
+    map.taken.insert(slug.clone(), offset);
     Some(slug)
 }
 
@@ -673,8 +771,9 @@ impl Anchors {
     /// as [`resolve_link`] returns it), if it has been registered.
     pub fn lookup(&self, fragment: &str) -> Option<i32> {
         self.offsets
+            .taken
             .get(fragment)
-            .or_else(|| self.github.get(fragment))
+            .or_else(|| self.github.taken.get(fragment))
             .copied()
     }
 }
@@ -720,6 +819,15 @@ impl LinkRanges {
         if start < end {
             self.ranges.push(LinkRange { start, end, dest });
         }
+    }
+
+    /// The link covering character `offset`, if any: its character range
+    /// and destination.
+    pub fn range_at(&self, offset: usize) -> Option<(std::ops::Range<usize>, &str)> {
+        self.ranges
+            .iter()
+            .find(|range| range.start <= offset && offset < range.end)
+            .map(|range| (range.start..range.end, range.dest.as_str()))
     }
 
     /// The destination of the link covering character `offset`, if any.

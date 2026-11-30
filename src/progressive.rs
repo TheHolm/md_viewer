@@ -14,7 +14,7 @@
 //! first ([`zoom_order`]); results of an older run are told apart by a
 //! generation number and dropped.
 
-use crate::graphics::{Cache, Graphic, RasterSettings, Rendered};
+use crate::graphics::{Cache, Graphic, Image, RasterSettings, Rendered};
 use crate::{Block, ImageState, Inline};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -213,6 +213,46 @@ pub struct Held {
     pub distance: f64,
     /// When it was put on the page (larger is newer).
     pub arrived: u64,
+}
+
+/// The result to store for a graphic whose block is not on the page yet,
+/// given the bytes the page holds (`held`), the bytes already stored for
+/// other blocks not on the page (`waiting`) and the document's `budget`:
+/// `rendered` itself if its pixels fit as well, otherwise the image
+/// without its pixels ([`without_pixels`]). The block then goes on the
+/// page with a spinner of the right size in the graphic's place, and the
+/// graphic is drawn again once it is near the view and there is room, as
+/// for a graphic dropped from the page. Without this, the graphics of a
+/// block waiting for one more of them were not counted against the budget
+/// at all: many large pictures in one paragraph could hold many times the
+/// budget.
+pub fn store_waiting(rendered: Rendered, held: usize, waiting: usize, budget: usize) -> Rendered {
+    match rendered {
+        Ok(image)
+            if held
+                .saturating_add(waiting)
+                .saturating_add(image.pixels.len())
+                > budget =>
+        {
+            Ok(without_pixels(&image))
+        }
+        other => other,
+    }
+}
+
+/// `image` with no pixels: its size, depth, labels and zoom limit only
+/// (see [`store_waiting`]); [`has_pixels`] tells it apart.
+pub fn without_pixels(image: &Image) -> Image {
+    Image {
+        pixels: Arc::new(Vec::new()),
+        ..image.clone()
+    }
+}
+
+/// False for an image stored without its pixels ([`without_pixels`]);
+/// every rendered image has at least one pixel.
+pub fn has_pixels(image: &Image) -> bool {
+    !image.pixels.is_empty()
 }
 
 /// The bytes `held` graphics hold, each shared buffer counted once.
@@ -440,6 +480,13 @@ impl Phase {
 /// may spend on one graphic before the pool counts it as stuck and starts
 /// another worker in its place (see [`Pool::rescue`]).
 pub const STALL_MS: u64 = 1000;
+
+/// The stack size of a render worker thread. The renderers (usvg, resvg,
+/// merman, mathra) recurse over the trees they build, each with its own
+/// depth limit; the default 2 MiB of a spawned thread leaves little room
+/// for a deep but allowed tree, and a stack overflow aborts the whole
+/// viewer rather than failing one graphic.
+pub const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most workers a pool starts beyond its own to stand in for stuck ones
 /// (see [`Pool::rescue`]), so a document full of files that never answer
@@ -682,7 +729,15 @@ impl Pool {
             move || {
                 let (shared, deliver, render) = (shared.clone(), deliver.clone(), render.clone());
                 let number = shared.join();
-                std::thread::spawn(move || work(&shared, number, &*deliver, &*render));
+                let shared_for_errors = shared.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("md-viewer-render".into())
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn(move || work(&shared, number, &*deliver, &*render));
+                if spawned.is_err() {
+                    // No thread (out of resources): the others still work.
+                    shared_for_errors.leave(number);
+                }
             }
         };
         for _ in 0..threads {

@@ -138,9 +138,11 @@ fn main() -> glib::ExitCode {
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    // Before GTK starts, so a SIGTERM during a slow start (a busy machine)
+    // also quits cleanly instead of killing the process.
+    quit_on_signals(&app);
     app.connect_startup(|app| {
         load_css();
-        quit_on_signals(app);
         gtk4::Window::set_default_icon_name(APP_ID);
         app.set_accels_for_action("win.open", &["<Control>o"]);
         app.set_accels_for_action("win.find", &["<Control>f"]);
@@ -616,6 +618,9 @@ struct Session {
     /// handed to the workers, and since when (see
     /// [`Session::force_stalled`]).
     stalled: Cell<Option<(usize, std::time::Instant)>>,
+    /// The pixel bytes stored for each graphic whose block is not on the
+    /// page yet (see `progressive::store_waiting`).
+    waiting_bytes: RefCell<std::collections::HashMap<usize, usize>>,
 }
 
 impl Session {
@@ -780,6 +785,22 @@ impl Session {
                 }
             } else {
                 let job = &self.jobs[id];
+                let waiting = {
+                    let mut waiting = self.waiting_bytes.borrow_mut();
+                    waiting.remove(&id);
+                    waiting.values().sum()
+                };
+                let rendered = progressive::store_waiting(
+                    rendered,
+                    self.held_bytes.get(),
+                    waiting,
+                    self.budget.get(),
+                );
+                if let Ok(image) = &rendered {
+                    self.waiting_bytes
+                        .borrow_mut()
+                        .insert(id, image.pixels.len());
+                }
                 progressive::place(
                     &mut self.blocks.borrow_mut(),
                     job.block,
@@ -873,6 +894,15 @@ impl Session {
             return;
         }
         self.wake_ticks();
+        {
+            // Their graphics now count as on the page.
+            let first = self.jobs.partition_point(|job| job.block < ready.start);
+            let end = self.jobs.partition_point(|job| job.block < ready.end);
+            let mut waiting = self.waiting_bytes.borrow_mut();
+            for id in first..end {
+                waiting.remove(&id);
+            }
+        }
         for index in ready {
             let offset = self.view.buffer().end_iter().offset();
             self.insert_block(index);
@@ -1286,6 +1316,14 @@ impl Session {
         lines: f64,
     ) -> Result<(ScaledTexture, Option<&'a Image>), &'a str> {
         match result {
+            Some(Ok(image)) if !progressive::has_pixels(image) => {
+                let texture = ScaledTexture::pending(
+                    f64::from(image.logical_width()),
+                    f64::from(image.logical_height()),
+                    self.view.upcast_ref(),
+                );
+                Ok((texture, Some(image)))
+            }
             Some(Ok(image)) => Ok((ScaledTexture::new(image), Some(image))),
             Some(Err(reason)) => Err(reason),
             None => {
@@ -1306,6 +1344,16 @@ impl Session {
     /// rendered, to be filled in when it arrives.
     fn place_graphic(&self, image: Option<&Image>, slot: Slot) {
         match image {
+            // Stored without its pixels (no room in the budget while its
+            // block waited): dropped, drawn when near the view.
+            Some(image) if !progressive::has_pixels(image) => {
+                self.note_limit(image);
+                let (width, height) = (u64::from(image.width), u64::from(image.height));
+                slot.size
+                    .set(usize::try_from(width * height * 4).unwrap_or(usize::MAX));
+                slot.held.set(Held::Dropped);
+                self.add_slot(Some(slot));
+            }
             Some(image) => self.add_graphic(image, slot),
             None => {
                 slot.held.set(Held::Pending);
@@ -1511,7 +1559,7 @@ impl Session {
             self.view.add_child_at_anchor(&card, &anchor);
             self.add_image_entry(&image.alt, offset, SearchTarget::Image(card.clone()));
             if let Some(dest) = &image.link {
-                self.make_picture_clickable(&card, dest);
+                self.make_picture_clickable(&card, dest, &image.alt);
             }
             let (width, height) = texture.logical_size();
             let mut pictures = self.resizable.pictures.borrow_mut();
@@ -1690,7 +1738,7 @@ impl Session {
                             let target = SearchTarget::Image(card.clone());
                             self.add_image_entry(&image.alt, offset, target);
                             if let Some(dest) = &image.link {
-                                self.make_picture_clickable(&card, dest);
+                                self.make_picture_clickable(&card, dest, &image.alt);
                             }
                             let slot = Slot::new(texture, None, None, offset, 0.0);
                             self.place_graphic(rendered, slot);
@@ -1925,21 +1973,22 @@ impl Session {
         if self.view.buffer().has_selection() {
             return;
         }
-        let Some(dest) = self.dest_at(x, y) else {
+        let Some((dest, shown)) = self.link_at(x, y) else {
             return;
         };
-        self.click_link(&dest);
+        self.click_link_shown(&dest, &shown);
     }
 
     /// Shows a pointer cursor over the link under `x, y`, if any.
     fn point_at(&self, x: f64, y: f64) {
-        let over_link = self.dest_at(x, y).is_some();
+        let over_link = self.link_at(x, y).is_some();
         self.view
             .set_cursor_from_name(if over_link { Some("pointer") } else { None });
     }
 
-    /// The link destination at buffer position `x, y` (widget coordinates).
-    fn dest_at(&self, x: f64, y: f64) -> Option<String> {
+    /// The link at buffer position `x, y` (widget coordinates): its
+    /// destination and the text it shows.
+    fn link_at(&self, x: f64, y: f64) -> Option<(String, String)> {
         let (bx, by) = self.view.window_to_buffer_coords(
             gtk4::TextWindowType::Widget,
             x.round() as i32,
@@ -1947,15 +1996,32 @@ impl Session {
         );
         let iter = self.view.iter_at_location(bx, by)?;
         let offset = iter.offset() as usize;
-        self.links.borrow().dest_at(offset).map(str::to_string)
+        let links = self.links.borrow();
+        let (range, dest) = links.range_at(offset)?;
+        let buffer = self.view.buffer();
+        let shown = buffer.text(
+            &buffer.iter_at_offset(range.start as i32),
+            &buffer.iter_at_offset(range.end as i32),
+            false,
+        );
+        Some((dest.to_string(), shown.to_string()))
     }
 
-    /// Acts on a link `dest`: a same-document anchor scrolls to its heading,
-    /// everything else is handed to the window. A local file is looked at
-    /// again first, in the background ([`file_facts_in_background`]), so the
-    /// decision uses the file as it is now and a stalled disk never freezes
-    /// the window; the link opens once that is done.
+    /// [`Session::click_link_shown`] for a link with no text of its own
+    /// (the tests click destinations directly).
+    #[cfg(test)]
     fn click_link(&self, dest: &str) {
+        self.click_link_shown(dest, "");
+    }
+
+    /// Acts on a link `dest` whose text reads `shown`: a same-document
+    /// anchor scrolls to its heading, everything else is handed to the
+    /// window; a web link whose text names another site asks first
+    /// (`links::link_action_shown`). A local file is looked at again first,
+    /// in the background ([`file_facts_in_background`]), so the decision
+    /// uses the file as it is now and a stalled disk never freezes the
+    /// window; the link opens once that is done.
+    fn click_link_shown(&self, dest: &str, shown: &str) {
         match links::resolve_link(&self.document, dest) {
             Resolved::Anchor(fragment) => {
                 let this = self.weak_self.borrow().as_ref().and_then(Weak::upgrade);
@@ -1977,19 +2043,27 @@ impl Session {
                     (session.open_link.as_ref())(action);
                 });
             }
-            other => (self.open_link.as_ref())(links::link_action(other, |_| None)),
+            other => (self.open_link.as_ref())(links::link_action_shown(other, shown, |_| None)),
         }
     }
 
-    /// The tooltip of the link `dest` shown over `widget`: what a click
-    /// does, including why a link is refused or asks first. A local file is
-    /// looked at in the background the first time (the tooltip says it is
-    /// being checked meanwhile, and is shown again over `widget` once the
-    /// result is in); the result is kept for later tooltips.
+    /// [`Session::link_tooltip_shown`] for a link with no text of its own.
+    #[cfg(test)]
     fn link_tooltip(&self, dest: &str, widget: &gtk4::Widget) -> String {
+        self.link_tooltip_shown(dest, "", widget)
+    }
+
+    /// The tooltip of the link `dest`, whose text reads `shown`, shown over
+    /// `widget`: what a click does, including why a link is refused or asks
+    /// first (see [`Session::click_link_shown`]). A local file is looked at
+    /// in the background the first time (the tooltip says it is being
+    /// checked meanwhile, and is shown again over `widget` once the result
+    /// is in); the result is kept for later tooltips.
+    fn link_tooltip_shown(&self, dest: &str, shown: &str, widget: &gtk4::Widget) -> String {
         let resolved = links::resolve_link(&self.document, dest);
         let Resolved::File(path) = &resolved else {
-            return links::link_tooltip(dest, &links::link_action(resolved, |_| None));
+            let action = links::link_action_shown(resolved, shown, |_| None);
+            return links::link_tooltip(dest, &action);
         };
         let state = self.file_checks.borrow().get(path).cloned();
         match state {
@@ -2076,8 +2150,8 @@ impl Session {
                 let Some(label) = gesture.widget().and_downcast::<gtk4::Label>() else {
                     return;
                 };
-                if let Some(dest) = label_link_at(&label, &links, x, y) {
-                    session.click_link(&dest);
+                if let Some((dest, shown)) = label_link_at(&label, &links, x, y) {
+                    session.click_link_shown(&dest, &shown);
                 }
             });
         }
@@ -2100,8 +2174,9 @@ impl Session {
                 return false;
             };
             match label_link_at(label, &links, f64::from(x), f64::from(y)) {
-                Some(dest) if !dest.is_empty() => {
-                    tooltip.set_text(Some(&session.link_tooltip(&dest, label.upcast_ref())));
+                Some((dest, shown)) if !dest.is_empty() => {
+                    let widget = label.upcast_ref();
+                    tooltip.set_text(Some(&session.link_tooltip_shown(&dest, &shown, widget)));
                     true
                 }
                 _ => false,
@@ -2113,23 +2188,24 @@ impl Session {
     /// cursor and a tooltip saying what a click does (worked out when
     /// hovered, so it is current), like a link in text. The image is the
     /// link's content, so the whole picture is the target.
-    fn make_picture_clickable(&self, card: &gtk4::Box, dest: &str) {
+    fn make_picture_clickable(&self, card: &gtk4::Box, dest: &str, alt: &str) {
         let weak = self
             .weak_self
             .borrow()
             .clone()
             .expect("session weak handle set after construction");
         let dest = dest.to_string();
+        let alt = alt.to_string();
         let click = gtk4::GestureClick::new();
         {
             let weak = weak.clone();
-            let dest = dest.clone();
+            let (dest, alt) = (dest.clone(), alt.clone());
             click.connect_released(move |gesture, presses, _, _| {
                 if gesture.current_button() != gdk::BUTTON_PRIMARY || !layout::opens_link(presses) {
                     return;
                 }
                 if let Some(session) = weak.upgrade() {
-                    session.click_link(&dest);
+                    session.click_link_shown(&dest, &alt);
                 }
             });
         }
@@ -2140,7 +2216,8 @@ impl Session {
             let Some(session) = weak.upgrade() else {
                 return false;
             };
-            tooltip.set_text(Some(&session.link_tooltip(&dest, card.upcast_ref())));
+            let tooltip_text = session.link_tooltip_shown(&dest, &alt, card.upcast_ref());
+            tooltip.set_text(Some(&tooltip_text));
             true
         });
     }
@@ -3301,6 +3378,7 @@ impl DocWindow {
             weak_self: RefCell::new(None),
             file_checks: RefCell::new(std::collections::HashMap::new()),
             stalled: Cell::new(None),
+            waiting_bytes: RefCell::new(std::collections::HashMap::new()),
         });
         session.weak_self.replace(Some(Rc::downgrade(&session)));
         {
@@ -3353,10 +3431,11 @@ impl DocWindow {
                     let Some(session) = weak.upgrade() else {
                         return false;
                     };
-                    match session.dest_at(f64::from(x), f64::from(y)) {
-                        Some(dest) if !dest.is_empty() => {
+                    match session.link_at(f64::from(x), f64::from(y)) {
+                        Some((dest, shown)) if !dest.is_empty() => {
                             let view = session.view.upcast_ref();
-                            tooltip.set_text(Some(&session.link_tooltip(&dest, view)));
+                            let text = session.link_tooltip_shown(&dest, &shown, view);
+                            tooltip.set_text(Some(&text));
                             true
                         }
                         _ => false,
@@ -3712,10 +3791,15 @@ fn open_file_to(window: &Rc<DocWindow>, path: PathBuf, origin: Origin, fragment:
     });
 }
 
-/// The raw destination of the link in `label` at label position `x, y`, if
-/// the pointer is over one. Used for clicking, the pointer cursor and the
-/// hover tooltip, so all three agree on the hit.
-fn label_link_at(label: &gtk4::Label, links: &[LabelLink], x: f64, y: f64) -> Option<String> {
+/// The link in `label` at label position `x, y`, if the pointer is over
+/// one: its raw destination and the text it shows. Used for clicking, the
+/// pointer cursor and the hover tooltip, so all three agree on the hit.
+fn label_link_at(
+    label: &gtk4::Label,
+    links: &[LabelLink],
+    x: f64,
+    y: f64,
+) -> Option<(String, String)> {
     let layout = label.layout();
     let scale = f64::from(pango::SCALE);
     let (hit, index, _trailing) =
@@ -3726,7 +3810,11 @@ fn label_link_at(label: &gtk4::Label, links: &[LabelLink], x: f64, y: f64) -> Op
     links
         .iter()
         .find(|link| link.range.contains(&(index as usize)))
-        .map(|link| link.dest.clone())
+        .map(|link| {
+            let text = label.text();
+            let shown = text.get(link.range.clone()).unwrap_or("").to_string();
+            (link.dest.clone(), shown)
+        })
 }
 
 /// The device scale of the window `widget` is in: the surface's fractional
@@ -4479,7 +4567,7 @@ mod tests {
         }];
         assert_eq!(
             label_link_at(&link_label, &links, 0.5, y),
-            Some("u".to_string())
+            Some(("u".to_string(), "Alice".to_string()))
         );
         let gap = vec![LabelLink {
             range: 10..20,
@@ -4698,8 +4786,74 @@ mod tests {
         );
         dialog.close();
         window.window.close();
+        shown_text_checks(app);
         hidden_code_checks(app);
         stalled_block_checks(app);
+    }
+
+    /// A link whose text names another site than it opens, in the text and
+    /// in a table cell (part of [`gtk_helpers`]): the link under the
+    /// pointer comes with its text, the tooltip warns and a click asks
+    /// first.
+    fn shown_text_checks(app: &adw::Application) {
+        let markdown = "Pay at [https://bank.example](https://evil.example/login).\n\n\
+                        | a |\n|---|\n| [bank.example](https://evil.example/) |\n";
+        let window = DocWindow::new(app);
+        let session = window.show_document(Path::new("/doc/shown.md"), md_viewer::render(markdown));
+        session.start(RasterSettings::default());
+        settle(&session);
+        let (range, _) = session
+            .links
+            .borrow()
+            .range_at(8)
+            .map(|(range, dest)| (range, dest.to_string()))
+            .expect("the link in the text");
+        let rect = session
+            .view
+            .iter_location(&session.view.buffer().iter_at_offset(range.start as i32 + 2));
+        let (x, y) = session.view.buffer_to_window_coords(
+            gtk4::TextWindowType::Widget,
+            rect.x(),
+            rect.y() + rect.height() / 2,
+        );
+        let (dest, shown) = session
+            .link_at(f64::from(x), f64::from(y))
+            .expect("a link under the point");
+        assert_eq!(
+            (dest.as_str(), shown.as_str()),
+            ("https://evil.example/login", "https://bank.example")
+        );
+        let view = session.view.clone().upcast::<gtk4::Widget>();
+        let tooltip = session.link_tooltip_shown(&dest, &shown, &view);
+        assert!(
+            tooltip.contains("its text shows bank.example but it opens evil.example"),
+            "{tooltip}"
+        );
+        session.click_at(f64::from(x), f64::from(y));
+        let dialog = confirmation(&window);
+        assert!(dialog.body().contains("its text shows bank.example"));
+        dialog.close();
+        pump(
+            || window.window.visible_dialog().is_none(),
+            Duration::from_secs(5),
+        );
+        // The same check for a link in a table cell.
+        let cell = descendants(session.view.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk4::Label>().ok())
+            .find(|label| label.text() == "bank.example")
+            .expect("the cell label");
+        let links = vec![LabelLink {
+            range: 0..12,
+            dest: "https://evil.example/".to_string(),
+        }];
+        let (_, height) = cell.layout().pixel_size();
+        let (dest, shown) =
+            label_link_at(&cell, &links, 1.0, f64::from(height) / 2.0).expect("the cell link");
+        assert_eq!(shown, "bank.example");
+        let tooltip = session.link_tooltip_shown(&dest, &shown, cell.upcast_ref());
+        assert!(tooltip.contains("but it opens evil.example"), "{tooltip}");
+        window.window.close();
     }
 
     /// Runs the main loop until `done` returns true, for at most `limit`
@@ -5090,6 +5244,49 @@ mod tests {
         }
     }
 
+    /// Checks of the memory budget for graphics whose block is not on the
+    /// page yet (part of [`gtk_helpers`]): one paragraph with twelve inline
+    /// pictures, the budget lowered to fit four. The pictures beyond the
+    /// budget are stored without their pixels, so the page never holds more
+    /// than the budget, and they go on the page as spinners of their real
+    /// size; those near the view are then drawn as room allows.
+    fn waiting_budget_checks(app: &adw::Application) {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let mut markdown = String::from("Pictures:");
+        for i in 0..12 {
+            image::RgbaImage::from_pixel(20, 10, image::Rgba([0, 0, 200, 255]))
+                .save(dir.path().join(format!("w{i}.png")))
+                .expect("write picture");
+            markdown += &format!(" ![w{i}](w{i}.png)");
+        }
+        let document = dir.path().join("doc.md");
+        let mut blocks = md_viewer::render(&markdown);
+        md_viewer::resolve_images(&mut blocks, &document);
+        let window = DocWindow::new(app);
+        let session = window.show_document(&document, blocks);
+        let picture_bytes = 20 * 10 * 4;
+        session.budget.set(4 * picture_bytes);
+        session.start(RasterSettings::default());
+        settle(&session);
+        let slots = session.slots.borrow();
+        let held: Vec<Held> = slots.iter().flatten().map(|slot| slot.held.get()).collect();
+        assert_eq!(held.len(), 12);
+        let drawn = held.iter().filter(|held| **held == Held::Drawn).count();
+        assert!((1..=4).contains(&drawn), "{held:?}");
+        assert!(session.held_bytes.get() <= session.budget.get());
+        let waiting = slots
+            .iter()
+            .flatten()
+            .find(|slot| slot.held.get() != Held::Drawn)
+            .expect("a picture without pixels");
+        assert!(waiting.texture.shows_spinner() || waiting.texture.message().is_some());
+        assert_eq!(waiting.texture.intrinsic_width(), 20);
+        assert_eq!(waiting.texture.intrinsic_height(), 10);
+        assert!(session.waiting_bytes.borrow().is_empty(), "all on the page");
+        drop(slots);
+        window.window.close();
+    }
+
     /// Checks of the memory budget on a real window (part of
     /// [`gtk_helpers`]), with the budget lowered to fit four pictures: a
     /// long document with many pictures loads completely while holding no
@@ -5099,6 +5296,7 @@ mod tests {
     /// the end draws the pictures there again, and the ones at the top are
     /// dropped instead.
     fn budget_checks(app: &adw::Application) {
+        waiting_budget_checks(app);
         let dir = tempfile::tempdir().expect("temporary directory");
         let mut markdown = String::new();
         for i in 0..12 {

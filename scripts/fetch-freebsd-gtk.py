@@ -28,6 +28,7 @@ Requires `python3`, GNU `tar` built with zstd support, and `zstd` on PATH.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -53,6 +54,76 @@ def download(url: str, dest: str) -> None:
     request = urllib.request.Request(url, headers={"User-Agent": "md_viewer-ci"})
     with urllib.request.urlopen(request) as response, open(dest, "wb") as out:
         shutil.copyfileobj(response, out)
+
+
+# pkg's base32 alphabet (libpkg/pkg_checksum.c).
+PKG_BASE32 = "ybndrfg8ejkmcpqxot1uwisza345h769"
+
+
+def pkg_base32(data: bytes) -> str:
+    """Encode `data` the way pkg encodes checksums (its own base32 bit order)."""
+    out = []
+    remain = -1
+    for i, byte in enumerate(data):
+        step = i % 5
+        if step == 0:
+            out.append(PKG_BASE32[byte & 0x1F])
+            remain = byte >> 5
+        elif step == 1:
+            x = remain | byte << 3
+            out += [PKG_BASE32[x & 0x1F], PKG_BASE32[x >> 5 & 0x1F]]
+            remain = x >> 10
+        elif step == 2:
+            x = remain | byte << 1
+            out.append(PKG_BASE32[x & 0x1F])
+            remain = x >> 5
+        elif step == 3:
+            x = remain | byte << 4
+            out += [PKG_BASE32[x & 0x1F], PKG_BASE32[x >> 5 & 0x1F]]
+            remain = x >> 10 & 0x3
+        else:
+            x = remain | byte << 2
+            out += [PKG_BASE32[x & 0x1F], PKG_BASE32[x >> 5 & 0x1F]]
+            remain = -1
+    if remain >= 0:
+        out.append(PKG_BASE32[remain])
+    return "".join(out)
+
+
+def package_checksum(data: bytes, kind: str) -> str:
+    """The checksum of `data` in pkg's format `kind` (the number before `$`):
+    0 SHA-256 base32, 1 SHA-256 hex, 2 BLAKE2b base32, 5 BLAKE2s base32;
+    an empty `kind` is the old plain SHA-256 hex."""
+    if kind in ("", "1"):
+        return hashlib.sha256(data).hexdigest()
+    if kind == "0":
+        return pkg_base32(hashlib.sha256(data).digest())
+    if kind == "2":
+        return pkg_base32(hashlib.blake2b(data).digest())
+    if kind == "5":
+        return pkg_base32(hashlib.blake2s(data).digest())
+    raise SystemExit(f"error: unknown package checksum type {kind!r}")
+
+
+def verify_sum(path: str, expected: str) -> None:
+    """Fail unless the file at `path` has the checksum `expected`, as the
+    repository catalogue (`packagesite.yaml`, fetched over HTTPS) records it
+    (`<type>$<checksum>`, see `package_checksum`).
+
+    A package changed on a mirror or in a cache on the way is refused instead
+    of being linked into the release.
+    """
+    kind, _, value = expected.rpartition("$")
+    with open(path, "rb") as f:
+        data = f.read()
+    if not value:
+        raise SystemExit(f"error: no checksum for {os.path.basename(path)}")
+    actual = package_checksum(data, kind)
+    if actual != value:
+        raise SystemExit(
+            f"error: checksum mismatch for {os.path.basename(path)}: "
+            f"expected {expected}, got {kind + '$' if kind else ''}{actual}"
+        )
 
 
 def package_url(repo: str, path: str) -> str:
@@ -234,6 +305,7 @@ def main(argv: list) -> int:
             pkg_file = os.path.join(work, "pkg.pkg")
             print(f"[{index}/{len(names)}] {name} {entry['version']}", flush=True)
             download(package_url(args.repo, entry["path"]), pkg_file)
+            verify_sum(pkg_file, entry.get("sum", ""))
             total += os.path.getsize(pkg_file)
             extract(pkg_file, args.sysroot)
             os.remove(pkg_file)

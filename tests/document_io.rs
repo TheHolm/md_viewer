@@ -95,25 +95,44 @@ fn read_limited_size_limit() {
     large.as_file().set_len(3 * 1024 * 1024).unwrap();
     let error = read_limited(large.path(), 2 * 1024 * 1024).unwrap_err();
     assert_eq!(error.to_string(), "file too large (3 MiB, limit 2 MiB)");
-    assert_eq!(MAX_FILE_BYTES, 512 * 1024 * 1024);
+    assert_eq!(MAX_FILE_BYTES, 64 * 1024 * 1024);
 }
 
-/// A file that holds more than its size said when it was checked (as if it
-/// grew meanwhile) is still refused: at most `limit + 1` bytes are read.
-/// Linux `/proc` files are regular files that report size 0 but have
-/// content, which stands in for a file growing after the check.
+/// Files on kernel file systems are refused: they report size 0 but can
+/// read without end (`/proc/self/pagemap`) or describe the running system
+/// (`/proc/self/environ`). An ordinary file is not.
 #[test]
-#[cfg(target_os = "linux")]
-fn read_limited_refuses_a_file_that_grew() {
-    let path = Path::new("/proc/self/status");
-    assert_eq!(fs::metadata(path).unwrap().len(), 0);
-    let error = read_limited(path, 10).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    assert_eq!(
-        error.to_string(),
-        "file too large (11 bytes, limit 10 bytes)"
-    );
-    assert!(!read_limited(path, MAX_FILE_BYTES).unwrap().is_empty());
+fn read_limited_refuses_kernel_file_systems() {
+    #[cfg(target_os = "linux")]
+    let paths = [
+        ("/proc/self/environ", "proc"),
+        ("/proc/self/pagemap", "proc"),
+        ("/sys/kernel/mm/transparent_hugepage/enabled", "sysfs"),
+    ];
+    #[cfg(target_os = "freebsd")]
+    let paths: [(&str, &str); 0] = [];
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    for (path, name) in paths {
+        let path = Path::new(path);
+        if !path.is_file() {
+            continue;
+        }
+        let error = read_limited(path, MAX_FILE_BYTES).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{path:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("file is on a kernel file system ({name})"),
+            "{path:?}"
+        );
+    }
+    let ordinary = tempfile::NamedTempFile::new().unwrap();
+    let file = fs::File::open(ordinary.path()).unwrap();
+    assert_eq!(md_viewer::kernel_file_system(&file), None);
+    // FreeBSD's procfs is not mounted by default; check it when it is.
+    #[cfg(target_os = "freebsd")]
+    if let Ok(file) = fs::File::open("/proc/curproc/status") {
+        assert_eq!(md_viewer::kernel_file_system(&file), Some("procfs"));
+    }
 }
 
 /// Anything but a regular file is refused before it is opened: a directory,

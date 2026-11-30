@@ -6,7 +6,7 @@ changes** summary (what also appears in the GitHub Release body) and a
 added at the top. `scripts/extract-release-notes.sh` prints just one release's
 section for the GitHub Release body.
 
-## v0.9.0 — Safer links, visible hidden characters, no stalls on slow files
+## v0.9.0 — Safer links, visible hidden characters, hardening against crafted documents
 
 ### User-facing changes
 
@@ -44,12 +44,32 @@ section for the GitHub Release body.
   below it may then move). Slow files no longer stop other graphics from
   rendering, and hovering or clicking a link to a file on a slow disk no
   longer freezes the window.
+- A web link whose text names a different site than the one it opens -
+  `[https://bank.example](https://evil.example)` - says so in its tooltip
+  and asks before opening. Look-alike international names are shown in
+  their `xn--` form, so they can't pass for the real name.
+- Very large tables (over 10,000 cells, or once a document has shown
+  100,000) and code blocks (over 1 MiB, or after 10,000 of them) are shown
+  as plain text with a note, instead of freezing the window while thousands
+  of widgets are built. Text is still searchable; such code has no copy
+  button.
+- Documents with many identical headings open quickly (100,000 `# a`
+  headings used to take minutes).
+- Files on kernel file systems (`/proc`, `/sys`, ...) are refused as
+  documents and pictures, and the largest file read is now 64 MiB
+  (was 512 MiB).
+- Many large pictures in one paragraph no longer exceed the memory budget
+  while the paragraph waits to be shown: those that do not fit appear as
+  spinners of their size and are drawn when scrolled near, as elsewhere.
+- A diagram that takes more than 30 seconds to lay out is given up and
+  shown as its source ("took too long to lay out").
+- Releases come with a `SHA256SUMS` file (see README).
 
 ### Details
 
 - Version 0.8.1 → 0.9.0 (new behaviour: confirmation for web and mail
-  links, the explicit list of safe file types, written-out hidden
-  characters, forced blocks).
+  links and for link text naming another site, the explicit list of safe
+  file types, written-out hidden characters, forced blocks, size caps).
 - New module `md_viewer::hidden`: `hidden_kind`, `display_safe` (every
   hidden character as `<U+XXXX>`), `code_display` (the same, keeping tabs,
   newlines and CRLF), `hidden_in_code`, `hidden_summary`, `hidden_warning`.
@@ -94,6 +114,50 @@ section for the GitHub Release body.
 - SIGINT/SIGTERM close the windows before quitting, so they disappear even
   when a thread stuck on a FUSE mount that never answers keeps the process
   alive.
+Crash resistance: render workers run with a 16 MiB stack
+  (`progressive::WORKER_STACK_BYTES`), and an SVG embedded in an embedded
+  SVG is left out (`graphics::one_nested_svg`): usvg recursed into nested
+  `data:` SVGs without limit, which could overflow the stack and abort the
+  viewer. Raster images embedded in an SVG are limited to 64 megapixels
+  (`EMBEDDED_MAX_PIXELS`) as well as by side.
+- `read_limited` refuses files on kernel file systems
+  (`md_viewer::kernel_file_system`, `fstatfs` through `rustix`, checked on
+  the opened file); `MAX_FILE_BYTES` is 64 MiB.
+- Caps: `MAX_TABLE_CELLS`, `MAX_DOCUMENT_CELLS`, `MAX_CODE_CARD_BYTES`,
+  `MAX_CODE_CARDS`, applied by `limit_blocks` at the end of `render`.
+- Heading anchors: `links::Slugs` keeps the next suffix per base slug.
+- Budget: `progressive::store_waiting`, `without_pixels`, `has_pixels`;
+  `Session::waiting_bytes`.
+- Diagram deadline: `graphics::DIAGRAM_DEADLINE` through merman's
+  `OperationControl::with_deadline`.
+- Fonts are no longer memory-mapped (resvg `memmap-fonts` off; a truncated
+  font file could crash the viewer with SIGBUS); the text family's files are
+  read into memory once (`graphics::font_setup`, `preload_files`), which is
+  faster than mapping them was.
+- Links: `links::shown_host`, `shown_text_risk`, `link_action_shown`,
+  `LinkRanges::range_at`; the GUI passes link text (`Session::link_at`,
+  `label_link_at`, picture alt text) to `click_link_shown` and
+  `link_tooltip_shown`.
+- Release builds have `overflow-checks = true`.
+- Release pipeline: the FreeBSD base set is checked against its pinned
+  SHA-256, each FreeBSD package against the repository catalogue's checksum
+  (`fetch-freebsd-gtk.py`, `verify_sum`, pkg's BLAKE2b base32 format), tools
+  are installed at pinned versions, binaries are built with
+  `cargo auditable` (dependency list embedded, `cargo deb --no-build`
+  packages it), and `SHA256SUMS` is published. `tests/ci_scripts.rs` checks
+  the checksum code and that the pipeline keeps these checks.
+- `fuzz/`: cargo-fuzz targets for the renderer, links, image decoding, SVG
+  rasterizing, math and Mermaid layout (run by hand with nightly). Fuzzing
+  found an SVG of 600 bytes that made usvg ask for 15 GB and abort the
+  viewer (an arc between points 10^60 apart): SVGs are now checked before
+  parsing (`graphics::check_path_cost`, `MAX_ARC_SEGMENTS`,
+  `MAX_PATH_SEGMENTS`, through `svgtypes`), also embedded ones. It also
+  found tiny-skia assertion failures on extreme coordinates, which the
+  viewer already catches ("renderer failed"; see BUGS.md).
+- SIGINT/SIGTERM handlers are installed before GTK starts, so a signal
+  during a slow start quits cleanly too.
+- `rustix` 1.1.6 (RUSTSEC-2026-0486, in xattr functions the viewer does not
+  use); `memmap2` is no longer a dependency.
 
 ## v0.8.1 — Heading links and a size limit for graphics
 
