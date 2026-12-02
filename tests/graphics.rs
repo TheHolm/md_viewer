@@ -3,8 +3,8 @@
 
 use md_viewer::graphics::{
     decode_image, hex_color, load_image, math_depth_em, math_svg, max_px_for, mermaid_svg,
-    rasterize, render_document, render_math, render_mermaid, zoom_limit, Cache, Graphic,
-    RasterSettings, DOCUMENT_BUDGET, FALLBACK_MAX_PX, MATH_SCALE, SCREEN_MULTIPLE,
+    rasterize, render_document, render_math, render_mermaid, zoom_limit, zoom_limit_within, Cache,
+    Graphic, RasterSettings, DOCUMENT_BUDGET, FALLBACK_MAX_PX, MATH_SCALE, SCREEN_MULTIPLE,
 };
 use md_viewer::{render, Block, ImageRef, Inline, Math};
 use std::path::{Path, PathBuf};
@@ -920,6 +920,86 @@ fn zoom_limit_checks_the_memory_budget() {
         "can't render: object memory limit reached (1526 MiB, limit 1024 MiB)"
     );
     assert!(zoom_limit(16_384.0, 16_384.0, max).is_ok());
+}
+
+/// The memory budget can be set (from the settings): `zoom_limit_within`
+/// refuses against it, naming it in the message, and `zoom_limit` uses the
+/// default.
+#[test]
+fn zoom_limit_within_a_budget() {
+    let max = [100_000, 100_000];
+    let mib = 1024 * 1024;
+    assert_eq!(
+        zoom_limit_within(2048.0, 2048.0, max, 8 * mib).unwrap_err(),
+        "can't render: object memory limit reached (16 MiB, limit 8 MiB)"
+    );
+    assert!(zoom_limit_within(2048.0, 2048.0, max, 16 * mib).is_ok());
+    assert_eq!(
+        zoom_limit_within(20_000.0, 20_000.0, max, DOCUMENT_BUDGET),
+        zoom_limit(20_000.0, 20_000.0, max)
+    );
+    assert_eq!(RasterSettings::default().budget, DOCUMENT_BUDGET);
+}
+
+/// A picture over the budget of its settings is refused, and the cache
+/// keeps results for different budgets apart: the same image renders
+/// within a larger budget after being refused under a smaller one, for
+/// image files, SVG files, formulas and diagrams alike.
+#[test]
+fn settings_budget_refuses_graphics() {
+    let mib = 1024 * 1024;
+    let small = RasterSettings {
+        budget: mib,
+        ..RasterSettings::default()
+    };
+    let large = RasterSettings::default();
+    let dir = temp_dir();
+    let png = write_image(dir.path(), "budget.png", 1024, 512, [0, 0, 255, 255]);
+    let svg = dir.path().join("budget.svg");
+    std::fs::write(
+        &svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="512"/>"#,
+    )
+    .unwrap();
+    let cache = Cache::shared();
+    for path in [png, svg] {
+        let graphic = Graphic::Image {
+            path,
+            inline: false,
+        };
+        let refused = cache.render(&graphic, &small).unwrap_err();
+        assert!(refused.contains("limit 1 MiB"), "{refused}");
+        assert!(cache.render(&graphic, &large).is_ok());
+        assert!(decode_image_err(&graphic, &small));
+    }
+    let math = Graphic::Math {
+        tex: r"\rule{1000pt}{1000pt}".to_string(),
+        display: true,
+    };
+    assert!(cache
+        .render(&math, &small)
+        .unwrap_err()
+        .contains("memory limit"));
+    let diagram = Graphic::Diagram {
+        source: "flowchart LR\n  A --> B".to_string(),
+    };
+    let tiny = RasterSettings {
+        budget: 1024,
+        ..RasterSettings::default()
+    };
+    assert!(cache
+        .render(&diagram, &tiny)
+        .unwrap_err()
+        .contains("memory limit"));
+    assert!(cache.render(&diagram, &large).is_ok());
+}
+
+/// True when decoding `graphic`'s file directly with `settings` fails.
+fn decode_image_err(graphic: &Graphic, settings: &RasterSettings) -> bool {
+    match graphic {
+        Graphic::Image { path, .. } => decode_image(path, settings).is_err(),
+        _ => false,
+    }
 }
 
 /// An SVG larger than the limit is refused before anything is allocated,

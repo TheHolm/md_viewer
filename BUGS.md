@@ -15,9 +15,6 @@ Background on the rendering crates is in `NOTES.md`.
 - mathra silently accepts unknown LaTeX commands (they come out invisible,
   with no error), so a misspelled command is neither reported nor shown as
   the fallback source.
-- Formulas are rendered once with the theme's text colour at load time;
-  switching between light and dark while a document is open leaves them in
-  the old colour.
 - Table cells containing math or images do not wrap (they are a row of labels
   and pictures, not one wrapping label).
 - A graphic still missing after one second (`progressive::STALL_MS`) goes
@@ -81,6 +78,12 @@ Background on the rendering crates is in `NOTES.md`.
 - An image file changed on disk shows the change only when the document is
   reopened or zoomed (nothing watches the file), and a change to a file an
   SVG image refers to (`<image href>`) is not noticed at all until restart.
+- Raising the memory budget in Preferences does not bring back a graphic
+  already refused as too large for the old budget ("object memory limit");
+  it renders when the document is reopened.
+- A failed or stalled graphic's message ("renderer failed", a late failure
+  after a spinner) keeps the text colour it was laid out in after a
+  light/dark switch; formulas and "memory limit" messages are redrawn.
 - Regex mode's `(?i)` uses the regex crate's simple case folding (`ß`
   does not match `ss` there, unlike in the other modes).
 
@@ -151,6 +154,15 @@ Background on the rendering crates is in `NOTES.md`.
   nothing; the tests check that a dangerous file, web link or mail link
   shows the dialog with Cancel as the default, and that nothing else is
   launched.
+- The "physical size" factor of a real monitor is only checked by hand:
+  headless X reports one monitor whose millimetre size is made up. The GUI
+  unit tests set the factor directly (`DocWindow::set_physical`) and check
+  that the setting applies `monitor_factor`; `settings::physical_factor` is
+  fully tested.
+- The settings file is saved from the GUI only in the unit tests (into a
+  temporary folder) and created by the binary in `tests/cli.rs`; saving at
+  quit (the application's `shutdown`) runs the same `Prefs::flush` the unit
+  tests call, but the signal itself is not checked.
 - Moving a window to another monitor (the surface's `notify::scale` and
   `enter-monitor` signals) is not tested: headless X has one monitor and
   one scale. The GUI unit tests call `Session::rescale` directly (whole and

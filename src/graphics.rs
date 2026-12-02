@@ -78,11 +78,16 @@ pub struct RasterSettings {
     /// A graphic larger than this at 100% zoom is refused with an error;
     /// one that fits is never drawn larger, whatever the zoom.
     pub max_px: [u32; 2],
+    /// The most bytes of pixels one graphic may take at 100% zoom: the
+    /// document's memory budget ([`DOCUMENT_BUDGET`] unless the user set
+    /// another); a graphic needing more is refused (see [`zoom_limit_within`]).
+    pub budget: usize,
 }
 
-/// The most bytes of pixels one document's graphics may hold at once (see
-/// `progressive::pick_drops`); a single graphic needing more at 100% zoom is
-/// refused (see [`zoom_limit`]).
+/// The most bytes of pixels one document's graphics may hold at once by
+/// default (see `progressive::plan_budget`; the user can choose another in
+/// the settings, `settings::Settings::budget_bytes`); a single graphic
+/// needing more at 100% zoom is refused (see [`zoom_limit`]).
 pub const DOCUMENT_BUDGET: usize = 1024 * 1024 * 1024;
 
 /// How many screens wide and high a graphic may be at most.
@@ -113,6 +118,18 @@ pub fn max_px_for(width: i32, height: i32, scale: f64) -> [u32; 2] {
 /// (or its size is not a finite number), when it has no area, or when its
 /// pixels alone would take more than the [`DOCUMENT_BUDGET`].
 pub fn zoom_limit(width: f32, height: f32, max_px: [u32; 2]) -> Result<f32, String> {
+    zoom_limit_within(width, height, max_px, DOCUMENT_BUDGET)
+}
+
+/// [`zoom_limit`] with a memory budget of `budget` bytes instead of the
+/// default [`DOCUMENT_BUDGET`]: a graphic whose pixels alone would take more
+/// than `budget` at 100% zoom is refused.
+pub fn zoom_limit_within(
+    width: f32,
+    height: f32,
+    max_px: [u32; 2],
+    budget: usize,
+) -> Result<f32, String> {
     if !(width.is_finite() && height.is_finite())
         || width > max_px[0] as f32
         || height > max_px[1] as f32
@@ -134,12 +151,12 @@ pub fn zoom_limit(width: f32, height: f32, max_px: [u32; 2]) -> Result<f32, Stri
         ));
     }
     let bytes = f64::from(width.ceil()) * f64::from(height.ceil()) * 4.0;
-    if bytes > DOCUMENT_BUDGET as f64 {
+    if bytes > budget as f64 {
         const MIB: f64 = 1024.0 * 1024.0;
         return Err(format!(
             "can't render: object memory limit reached ({} MiB, limit {} MiB)",
             (bytes / MIB).ceil(),
-            DOCUMENT_BUDGET / (1024 * 1024)
+            budget / (1024 * 1024)
         ));
     }
     let limit = (max_px[0] as f32 / width).min(max_px[1] as f32 / height);
@@ -165,6 +182,7 @@ impl Default for RasterSettings {
             color: [0, 0, 0],
             zoom: 1.0,
             max_px: FALLBACK_MAX_PX,
+            budget: DOCUMENT_BUDGET,
         }
     }
 }
@@ -178,6 +196,7 @@ impl RasterSettings {
             self.zoom.to_bits(),
             self.color,
             self.max_px,
+            self.budget,
         )
     }
 }
@@ -588,7 +607,15 @@ fn embedded_raster_fits(bytes: &[u8], max_px: [u32; 2]) -> bool {
 /// resolving to `font_px`, within [`FALLBACK_MAX_PX`]. Fails on invalid SVG,
 /// an empty image or one larger than the limit.
 pub fn rasterize(svg: &str, font_px: f32, scale: f32) -> Rendered {
-    rasterize_within(svg, font_px, scale, 1.0, FALLBACK_MAX_PX, None)
+    rasterize_within(
+        svg,
+        font_px,
+        scale,
+        1.0,
+        FALLBACK_MAX_PX,
+        DOCUMENT_BUDGET,
+        None,
+    )
 }
 
 /// Rasterizes `svg` at `scale` device pixels per SVG pixel (`em` units
@@ -608,6 +635,7 @@ fn rasterize_within(
     scale: f32,
     zoom: f32,
     max_px: [u32; 2],
+    budget: usize,
     resources: Option<&Path>,
 ) -> Rendered {
     check_path_cost(svg)?;
@@ -619,10 +647,11 @@ fn rasterize_within(
     } else {
         1.0
     };
-    let max_zoom = zoom_limit(
+    let max_zoom = zoom_limit_within(
         size.width() * scale / zoom,
         size.height() * scale / zoom,
         max_px,
+        budget,
     )?;
     let scale = scale * (max_zoom / zoom).min(1.0);
     let width = ((size.width() * scale).ceil() as u32).clamp(1, max_px[0]);
@@ -734,6 +763,7 @@ pub fn render_math(tex: &str, display: bool, settings: &RasterSettings) -> Rende
         settings.scale,
         settings.zoom,
         settings.max_px,
+        settings.budget,
         None,
     )?;
     // Drawn smaller than asked when capped; the logical size and depth stay
@@ -871,6 +901,7 @@ fn rasterize_diagram(svg: &str, settings: &RasterSettings) -> Rendered {
         settings.scale * settings.zoom,
         settings.zoom,
         settings.max_px,
+        settings.budget,
         None,
     )?;
     image.scale = settings.scale;
@@ -943,6 +974,7 @@ pub fn decode_image(path: &Path, settings: &RasterSettings) -> Rendered {
             device_scale,
             1.0,
             settings.max_px,
+            settings.budget,
             path.parent(),
         );
     }
@@ -954,10 +986,11 @@ pub fn decode_image(path: &Path, settings: &RasterSettings) -> Rendered {
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
     let (file_width, file_height) = oriented(decoder.dimensions(), orientation);
     // One file pixel is one logical pixel, `device_scale` device pixels.
-    let max_zoom = zoom_limit(
+    let max_zoom = zoom_limit_within(
         file_width as f32 * device_scale,
         file_height as f32 * device_scale,
         settings.max_px,
+        settings.budget,
     )?;
     // A backstop in case the header lied about the size.
     let mut limits = image::Limits::default();
@@ -1088,14 +1121,14 @@ fn cap_inline(mut image: Image, settings: &RasterSettings) -> Image {
 }
 
 /// The exact, hashable form of [`RasterSettings`].
-type SettingsKey = (u32, u32, u32, [u8; 3], [u32; 2]);
+type SettingsKey = (u32, u32, u32, [u8; 3], [u32; 2], usize);
 
 /// What a cached formula is looked up by: source, display flag, settings.
 type MathKey = (String, bool, SettingsKey);
 
 /// What a decoded image is looked up by: path, the file's stamp, device
-/// scale, body font size, size limit.
-type ImageKey = (PathBuf, Option<FileStamp>, u32, u32, [u32; 2]);
+/// scale, body font size, size limit, memory budget.
+type ImageKey = (PathBuf, Option<FileStamp>, u32, u32, [u32; 2], usize);
 
 /// What identifies one version of a file for the image cache: its size,
 /// modification time (seconds and nanoseconds since the epoch) and inode.
@@ -1204,6 +1237,7 @@ impl Cache {
                     settings.scale.to_bits(),
                     settings.font_px.to_bits(),
                     settings.max_px,
+                    settings.budget,
                 );
                 let inline_key = (key.clone(), settings.zoom.to_bits());
                 if *inline {

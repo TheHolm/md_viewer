@@ -13,6 +13,7 @@ pub mod layout;
 pub mod links;
 pub mod progressive;
 pub mod search;
+pub mod settings;
 pub mod zoom;
 
 use graphics::Rendered;

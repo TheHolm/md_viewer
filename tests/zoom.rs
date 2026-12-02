@@ -203,3 +203,46 @@ fn ceiling_keeping_level() {
     zoom.set_ceiling_keeping_level(0.2);
     assert_eq!(zoom.max(), 1.0);
 }
+
+/// A zoom with another home level (the settings' default zoom) starts
+/// there, shows no indicator there, and resets to it rather than to 100%;
+/// 100% then shows the indicator.
+#[test]
+fn home_level() {
+    let mut zoom = Zoom::with_home(1.5);
+    assert_eq!((zoom.level(), zoom.home()), (1.5, 1.5));
+    assert!(zoom.at_home());
+    assert_eq!(zoom.indicator(), None);
+    assert!(zoom.zoom_out());
+    assert_eq!(zoom.indicator().as_deref(), Some("125%"));
+    zoom.set(1.0);
+    assert_eq!(zoom.indicator().as_deref(), Some("100%"));
+    assert!(zoom.reset());
+    assert_eq!(zoom.level(), 1.5);
+    assert!(!zoom.reset());
+    // Changing the home level leaves the level where it is.
+    zoom.set_home(0.8);
+    assert_eq!((zoom.level(), zoom.home()), (1.5, 0.8));
+    assert_eq!(zoom.indicator().as_deref(), Some("150%"));
+    assert!(zoom.reset());
+    assert_eq!(zoom.level(), 0.8);
+    // A reset stops at the ceiling; at a ceiling below home the indicator
+    // shows the level and "(max)".
+    zoom.set_home(2.0);
+    zoom.set_ceiling(1.25);
+    zoom.reset();
+    assert_eq!(zoom.level(), 1.25);
+    assert_eq!(zoom.indicator().as_deref(), Some("125% (max)"));
+}
+
+/// Home levels out of range are clamped, and one that is not a number is
+/// 100%; the default zoom's home is 100%.
+#[test]
+fn home_level_is_clamped() {
+    assert_eq!(Zoom::with_home(10.0).home(), MAX);
+    assert_eq!(Zoom::with_home(0.0).home(), MIN);
+    assert_eq!(Zoom::with_home(f64::NAN).home(), 1.0);
+    assert_eq!(Zoom::with_home(f64::NAN).level(), 1.0);
+    assert_eq!(Zoom::default().home(), 1.0);
+    assert_eq!(Zoom::with_home(1.0), Zoom::default());
+}
