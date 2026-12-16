@@ -381,3 +381,16 @@ fn pending_size_is_lines_of_text() {
     assert_eq!(pending_size(10.0, 2.0, 2.0), 40.0 * LINE_HEIGHT);
     assert_eq!(pending_size(15.0, 0.5, 2.0), 15.0 * LINE_HEIGHT);
 }
+
+/// A link click needs a press and a release on the same link with nothing
+/// selected: a drag that selects, or that ends elsewhere, does not open it.
+#[test]
+fn link_click_completes_only_on_the_same_link_with_no_selection() {
+    use md_viewer::layout::link_click_completes as completes;
+    assert!(completes(Some("a.md"), Some("a.md"), false));
+    assert!(!completes(Some("a.md"), Some("a.md"), true));
+    assert!(!completes(Some("a.md"), Some("b.md"), false));
+    assert!(!completes(Some("a.md"), None, false));
+    assert!(!completes(None, Some("a.md"), false));
+    assert!(!completes(None, None, false));
+}

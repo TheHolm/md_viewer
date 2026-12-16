@@ -57,6 +57,19 @@ pub fn opens_link(presses: i32) -> bool {
     presses == 1
 }
 
+/// Whether a primary-button click on a selectable label completes a link
+/// click: it was pressed on the link `pressed` (its destination, `None`
+/// off a link), released on the link `released`, the same one, and the
+/// press-and-release left nothing selected. A drag that selects text, or one
+/// that ends on another link or off the link, is not a click.
+pub fn link_click_completes(
+    pressed: Option<&str>,
+    released: Option<&str>,
+    has_selection: bool,
+) -> bool {
+    !has_selection && pressed.is_some() && pressed == released
+}
+
 /// How long the copy button of a code card shows its check mark after
 /// copying, in milliseconds.
 pub const COPY_FEEDBACK_MS: u64 = 1500;

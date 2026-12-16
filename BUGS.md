@@ -152,6 +152,15 @@ Background on the rendering crates is in `NOTES.md`.
   delivering a late result and a late failure) and `Pool::rescue` is
   unit-tested with a job that blocks.
 
+- Real clicks on a table cell's link (press, drag, release through GTK's
+  event dispatch) cannot be synthesised by the tests; the decision logic
+  (`label_click_target`, `layout::link_click_completes`) is tested, but the
+  event controller itself and `event_label_point` are not (GTK has no
+  public way to construct a button event). The clicks were checked by hand
+  with `xdotool` on Xvfb (a click opens, a drag selects and opens nothing,
+  a click after a selection opens); the pointer cursor after a click is
+  only checked by hand.
+
 - The link confirmation dialog's "Open Anyway" (which hands the file or
   URL to its default application) is not exercised by the tests, to launch
   nothing; the tests check that a dangerous file, web link or mail link

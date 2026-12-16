@@ -721,6 +721,26 @@ Things learned the hard way; add to this list when you learn another.
   `keydown ctrl click 4 keyup ctrl` zooms in, `key ctrl+0`); combine with
   `import` screenshots. The automated tests cannot press keys, so zoom and
   the copy button are checked this way.
+- Hit-testing a `GtkLabel`'s Pango layout (`label_link_at`): the pointer
+  position is in widget coordinates, but a label larger than its text (a
+  table cell stretched by a taller neighbour in its row, `yalign` 0.5 by
+  default) draws the layout at `Label::layout_offsets`; subtract them
+  first, or the clickable zone, pointer cursor and tooltip sit at the
+  label's top left instead of over the text. The offsets are only
+  meaningful once the label is allocated, so a test must put it in a window
+  and wait for a size.
+- A selectable `GtkLabel` (the table cells) claims every press with its own
+  exclusive click gesture, which cancels any other gesture on it, so a
+  `GestureClick` there never fires on a real click (emitting its signals in
+  a test hides this). Cell links are watched with a capture-phase
+  `EventControllerLegacy` (`make_label_clickable`), which sees the button
+  events without claiming them, so selection by dragging still works: the
+  press remembers the link, and the click completes in an idle callback
+  after the label has handled the release (a plain click then leaves
+  nothing selected; a drag leaves a selection and opens nothing). Event
+  positions are surface coordinates (`event_label_point`). The label sets
+  the "text" cursor on press, so the pointer cursor is set again afterwards.
+  A double click opens the link on its first click (then selects a word).
 - Link safety (`links::link_action`, `local_file_risk`, `mail_risk`,
   `web_risk`, `link_tooltip`): `http`/`https` go to the browser (a remote
   `.md` too: the viewer never fetches), `mailto:` to the mail client, local

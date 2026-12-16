@@ -6,6 +6,36 @@ changes** summary (what also appears in the GitHub Release body) and a
 added at the top. `scripts/extract-release-notes.sh` prints just one release's
 section for the GitHub Release body.
 
+## v0.10.1 — Links in table cells
+
+### User-facing changes
+
+- Fixed links in table cells: the clickable area, pointer cursor and
+  tooltip were at the top of the cell instead of over the link text
+  whenever the row was taller than the text (for example next to a cell
+  that wraps onto several lines), and clicking a link did nothing at all.
+  A link now opens when the mouse button is released over it, provided the
+  click selected nothing; dragging from a link selects text as in any other
+  cell, and the pointer stays a hand over the link after a click.
+
+### Details
+
+- `label_link_at` gave the pointer position, which is relative to the label
+  widget, straight to the label's Pango layout. A label stretched by its
+  row draws the layout at an offset (`Label::layout_offsets`, from its
+  alignment), so the hit zone was shifted by that offset. The offset is
+  now subtracted first. Click, cursor and tooltip share the function, so
+  all three are fixed.
+- A table cell is a selectable `GtkLabel`, whose own click gesture claims
+  every press and so cancelled the `GestureClick` the viewer put on it. The
+  click is now watched by a capture-phase `EventControllerLegacy`, which sees
+  the button events without claiming them. The press remembers the link
+  under it; once the label has handled the release, the link opens if the
+  release is on the same link and nothing is selected
+  (`label_click_target`, `layout::link_click_completes`). The pointer cursor
+  is set again afterwards, because the label resets it to the text cursor
+  when pressed.
+
 ## v0.10.0 — Settings and a Preferences dialog
 
 ### User-facing changes
