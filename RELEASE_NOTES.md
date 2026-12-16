@@ -6,6 +6,72 @@ changes** summary (what also appears in the GitHub Release body) and a
 added at the top. `scripts/extract-release-notes.sh` prints just one release's
 section for the GitHub Release body.
 
+## v0.10.0 — Settings and a Preferences dialog
+
+### User-facing changes
+
+- A Preferences dialog (the new main menu button in the header bar, or
+  Ctrl+,) with settings that are kept between runs:
+  - **Style**: follow the desktop's light/dark preference (as before), or
+    always light, or always dark.
+  - **Default Zoom**: the zoom new windows open at; Ctrl+0 and clicking
+    the zoom indicator return to it, and the indicator is hidden there.
+  - **Remember Last Zoom**: open new windows at the zoom last used instead.
+  - **Same Physical Size on Every Monitor**: scale the whole page by the
+    monitor's pixel density (from the size it reports), so text and
+    pictures are the same size on a HiDPI laptop and an external monitor.
+  - **Memory per Document**: how much memory one document's pictures may
+    hold (128 MiB to 8 GiB; 1 GiB as before by default).
+  Changes apply at once to every open window.
+- The bottom of the Preferences dialog quietly shows the application's
+  version, the author and the project's GitHub address, as plain text on
+  one dimmed line (for example `MD Viewer v0.10.0 · by TheHolm · https://...`).
+- The settings are saved in `~/.config/md_viewer/settings.ini`
+  (`$XDG_CONFIG_HOME`), created with the defaults on the first run. It can
+  be edited by hand: every key has a comment, a missing or invalid value
+  takes its default, and the viewer never rewrites a file it could not
+  read. This is the only file the viewer writes; documents are still never
+  modified.
+- Formulas follow a switch between light and dark while a document is open
+  (they used to keep the old text colour until the document was reopened).
+
+### Details
+
+- Version 0.9.0 → 0.10.0 (new feature: settings).
+- New module `md_viewer::settings`: `Settings` (`parse`/`parse_checked`
+  through a GLib `KeyFile`, `serialize`, `normalized`, `initial_zoom`,
+  `budget_bytes`), `ColorScheme`, `nearest_step`, `clamp_zoom`,
+  `clamp_budget`, `physical_factor` (logical pixels per inch over 96,
+  rounded to hundredths, clamped to 0.5-2.0, 1.0 for a monitor narrower than
+  100 mm), `config_path`, `load_or_create` (creates a missing file; never
+  changes an existing one) and `save` (temporary file, then rename).
+- `Zoom` has a home level (`with_home`, `home`, `set_home`, `at_home`):
+  `reset` returns to it and the indicator is hidden there.
+- `RasterSettings` carries the memory budget (`budget`), which is part of
+  the formula and image cache keys; `graphics::zoom_limit_within` refuses
+  against it (`zoom_limit` keeps the default `DOCUMENT_BUDGET`).
+- GUI: `Prefs` (the shared settings: loaded in `startup` after the command
+  line is parsed, so `--help`/`--version` create nothing; changes applied
+  to every window and saved 500 ms after the last one and at quit),
+  `preferences_dialog` (`adw::PreferencesDialog`, `win.preferences`),
+  `DocWindow::effective_zoom` (zoom times the physical-size factor, with
+  the document's limits divided by the factor), `Session::recolor` (after
+  `adw::StyleManager`'s `dark`/`high-contrast` notify, once GTK has
+  recomputed the text colour) and `Session::set_budget`. Only zoom changes
+  the user makes are remembered, not a document's ceiling.
+- `md_viewer::{AUTHOR, REPO_URL, about_line}` feed a footer group at the
+  bottom of the Preferences dialog: one dimmed, selectable `gtk4::Label` of
+  plain text (no markup, nothing clickable). Tests in `tests/version.rs`
+  and `prefs_checks`.
+- Tests: `tests/settings.rs`; home-level zoom tests; budget tests in
+  `tests/graphics.rs`; `tests/cli.rs` runs every child with its own
+  `XDG_CONFIG_HOME` and checks the file is created on first run, left alone
+  when hand-written, and that an unreadable one is reported once; the GUI
+  unit tests (`prefs_checks`) cover the default and remembered zoom, the
+  physical-size factor, the budget, recolouring after a real dark switch,
+  the dialog's rows and saving, with the settings kept in memory so the
+  tests never touch the user's file.
+
 ## v0.9.0 — Safer links, visible hidden characters, hardening against crafted documents
 
 ### User-facing changes

@@ -13,6 +13,7 @@ pub mod layout;
 pub mod links;
 pub mod progressive;
 pub mod search;
+pub mod settings;
 pub mod zoom;
 
 use graphics::Rendered;
@@ -28,6 +29,13 @@ pub const APP_NAME: &str = "MD Viewer";
 /// `<APP_ID>.desktop` file (and through that to its icon, also named
 /// `APP_ID`) by this ID, so it must agree with the files in `data/`.
 pub const APP_ID: &str = "io.github.TheHolm.md_viewer";
+
+/// The author's name as shown in the Preferences dialog.
+pub const AUTHOR: &str = "TheHolm";
+
+/// The project's GitHub page, shown as plain text (not a link) at the bottom
+/// of the Preferences dialog. The viewer never fetches or opens it.
+pub const REPO_URL: &str = "https://github.com/TheHolm/md_viewer";
 
 /// The MIME types of Markdown documents, as offered by the file chooser and
 /// listed in the `.desktop` file's `MimeType=` key.
@@ -94,6 +102,12 @@ const VERSION_FILE: &str = include_str!("../VERSION");
 /// whitespace (the trailing newline) is stripped.
 pub fn version() -> &'static str {
     VERSION_FILE.trim()
+}
+
+/// The line at the bottom of the Preferences dialog: the application name,
+/// its version, the author and the project's address, as plain text.
+pub fn about_line() -> String {
+    format!("{APP_NAME} v{} · by {AUTHOR} · {REPO_URL}", version())
 }
 
 /// The most levels of indentation written for nested lists (and block

@@ -10,7 +10,10 @@ you learn something a future session would need, update it.
 `md_viewer` is a small GTK4/libadwaita desktop application for viewing
 Markdown documents. It is a viewer only: it opens the file given on the
 command line (or picked with the file chooser), renders it read-only in a
-scrollable window, and never writes to it. The window title is "MD Viewer" (prefixed with the open file's name)
+scrollable window, and never writes to it. The only file it ever writes is
+its own settings file (`$XDG_CONFIG_HOME/md_viewer/settings.ini`, created
+with the defaults on first run and saved when a setting changes, see
+`src/settings.rs`). The window title is "MD Viewer" (prefixed with the open file's name)
 and the application ID is `io.github.TheHolm.md_viewer`. The package,
 library and binary are all named `md_viewer`. The version is
 declared in the `VERSION` file at the repository root, the single source of
@@ -72,7 +75,8 @@ run there; runtime verification on a real FreeBSD system is a manual step.
 
 - `src/main.rs` - the GTK4/libadwaita GUI: the application and its windows.
   Each window is a `DocWindow`: an `adw::ToolbarView` with a header bar
-  (Open button on the left, a small loading `adw::Spinner` on the right)
+  (Open button on the left; the main menu button - Preferences - and a small
+  loading `adw::Spinner` on the right)
   over either the empty start page (`adw::StatusPage`, shown when no `FILE`
   is given) or the document: a read-only `GtkTextView` in a
   `GtkScrolledWindow`, in a `GtkOverlay` whose `GtkRevealer` "cover" (a
@@ -287,8 +291,30 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   so `Pool::submit` can add more jobs for lazy rendering; cancelled on
   `cancel` or drop, which wakes the waiters; a result finished at that
   moment may still arrive, so the GUI tags runs with a generation).
+- `src/settings.rs` (`md_viewer::settings`) - the persistent settings,
+  pure apart from the file: `Settings` (colour scheme, default zoom, remember
+  last zoom and the last zoom, "physical size", memory budget in MiB),
+  `parse` (a GLib `KeyFile`; never fails, each bad key takes its default,
+  values clamped/snapped) and `serialize` (written by hand, every key with a
+  comment), `initial_zoom`, `budget_bytes`, `physical_factor` (logical
+  pixels per inch over 96, from the monitor's width in mm; 1.0 below
+  `MIN_MONITOR_MM`, clamped to 0.5-2.0), `config_path`, `load_or_create`
+  (reads through `read_limited`; a missing file is created with the
+  defaults; an existing one is never rewritten on startup, even if
+  invalid) and `save` (temporary file in the same folder, then rename).
+  The GUI side is `Prefs` in `main.rs`: one per thread (`prefs()`), loaded
+  in `connect_startup` (after clap, so `--help` creates nothing), applying
+  each change to every registered window (`Prefs::update`) and saving
+  `SAVE_DELAY_MS` after the last change and at `shutdown` (`flush`). The
+  Preferences dialog (`preferences_dialog`, an `adw::PreferencesDialog`,
+  `win.preferences`, Ctrl+, and the header bar's main menu) changes them
+  through `Prefs::update`. Its footer (`about_line`, `AUTHOR`, `REPO_URL`
+  from `lib.rs`) is one dimmed, selectable `gtk4::Label` of plain text, with
+  the address written out rather than linked (a `LinkButton` sits on its own
+  line and the viewer opens nothing). The address is GitHub's; `origin` is a
+  private Gitea server and must not appear in the code.
 - `src/zoom.rs` (`md_viewer::zoom`) - zoom levels (`STEPS`, 50%-300%),
-  `Zoom` (step in/out, reset, free `set` for pinches, `scroll` accumulating
+  `Zoom` (step in/out, reset to its `home` level, free `set` for pinches, `scroll` accumulating
   wheel clicks and stopping at the ends, the document's `ceiling` that every
   change is clamped to, and the header bar `indicator` text),
   `wheel_clicks` (touchpad pixels to clicks) and the zoom CSS.
@@ -359,7 +385,9 @@ run there; runtime verification on a real FreeBSD system is a manual step.
     zoom, the inline cap and shrinking, and a raster image embedded in an
     SVG), the size limit (ten screens, `zoom_limit`, oversized SVGs,
     formulas, PNGs and a PNG bomb refused, zoom stopping at the limit for
-    formulas, diagrams and images), filling in whole documents,
+    formulas, diagrams and images), the memory budget (the default, and one
+    from the settings refusing images, SVG files, formulas and diagrams,
+    kept apart from the default in the cache), filling in whole documents,
     that the showcase fixture renders, and that the root `showcase.md`
     renders with no fallbacks at all (every formula and diagram `Ok`)
   - `layout.rs` - the `md_viewer::layout` functions
@@ -369,14 +397,23 @@ run there; runtime verification on a real FreeBSD system is a manual step.
     text-only, non-local skipped, standalone flag), `Progress`,
     `zoom_order`, `Phase`, worker counts and the `Pool` (delivers every
     result, stops when cancelled or dropped)
-  - `zoom.rs` - zoom steps, clamping, scroll accumulation and the zoom CSS
-  - `cli.rs` - the binary end to end: `--version`, `--help` and argument
-    errors always; with a display (`DISPLAY`/`WAYLAND_DISPLAY` set) also an
+  - `zoom.rs` - zoom steps, clamping, scroll accumulation, the home level
+    and the zoom CSS
+  - `settings.rs` - the settings: defaults, round trip, bad and
+    out-of-range values, text that is not a key file, `initial_zoom`,
+    `budget_bytes`, `physical_factor`, creating the file on first run,
+    leaving existing (valid, invalid, unreadable) files untouched, a file
+    that cannot be created, and saving
+  - `cli.rs` - the binary end to end, each run with its own empty
+    `XDG_CONFIG_HOME`: `--version`, `--help` and argument errors always
+    (creating no settings file); with a display (`DISPLAY`/`WAYLAND_DISPLAY` set) also an
     unreadable file (status 1), the empty start window (no `FILE`),
     opening both fixtures, the root `showcase.md` and a large generated
     document, and closing that one while it is still loading, checking
     that the viewer stays up, prints no GTK criticals and exits 0 on
-    SIGTERM. Without a display those tests print "skipped" and pass
+    SIGTERM; the first run creating the settings file, and a hand-written
+    one being used and left alone (an unreadable one reported once).
+    Without a display those tests print "skipped" and pass
   - `desktop.rs` - the files in `data/`: the `.desktop` file agrees with
     `APP_ID`, `APP_NAME` and `MARKDOWN_MIME_TYPES` and passes
     `desktop-file-validate` (skipped if not installed), the icons render at
@@ -483,15 +520,19 @@ run there; runtime verification on a real FreeBSD system is a manual step.
 - Zoom (50%-300%) scales text, tables, code cards, math and diagrams;
   graphics are re-rendered sharp at the new size, visible ones first. The
   zoom belongs to the window and carries over to the next document opened
-  in it; it is not saved between runs. A document can lower the maximum:
+  in it. A new window opens at the settings' default zoom (Ctrl+0 and the
+  indicator return to it: `Zoom`'s home level), or at the zoom last chosen
+  when "remember last zoom" is on (`Prefs::note_zoom`, only for changes the
+  user makes: `DocWindow::change_zoom`, not the ceiling's
+  `apply_zoom(.., false)`). A document can lower the maximum:
   the window's zoom stops where anything on the page (any graphic, or the
   largest heading) would exceed the size limit (ten screens, see
   `graphics`). Graphics are measured as they render, so a graphic arriving
   later can lower the ceiling below the current zoom; the window then zooms
   out to it (`Session::note_limit`/`report_limit` -> `DocWindow::limit_zoom`,
   reported after a poll so nothing is borrowed). The header bar shows the
-  zoom percentage when it is not 100% ("(max)" at the ceiling); clicking it
-  resets the zoom.
+  zoom percentage when it is not the default ("(max)" at the ceiling);
+  clicking it resets the zoom.
 - A fenced code block whose info string starts with `mermaid`
   (case-insensitive) is a `Block::Mermaid` diagram, drawn on a white card
   in both themes (Mermaid's colours assume a light background).
@@ -979,6 +1020,30 @@ Things learned the hard way; add to this list when you learn another.
   applies `RUSTFLAGS` to host build scripts too, and the host gcc rejects
   clang's `--target=` (the first v0.9.0 FreeBSD run failed this way).
   `tests/ci_scripts.rs` (`cross_link_flags_stay_off_host_builds`) checks it.
+- Settings and the GUI tests: the in-process GUI tests never run
+  `connect_startup`, so `Prefs` stays in memory (`path` is `None`) and
+  nothing is ever written to the user's settings; `prefs_checks` points it
+  at a temporary folder to check saving, then back. GLib caches
+  `user_config_dir()` once per process, so a test cannot redirect it by
+  setting `XDG_CONFIG_HOME` after GLib has read it; `tests/cli.rs` sets it
+  for each child process instead.
+- "Physical size" is an extra factor on the zoom, not a zoom of its own:
+  the page is drawn at `DocWindow::effective_zoom` (`Zoom::level` times
+  `DocWindow::physical`), which is what reaches the zoom CSS,
+  `RasterSettings::zoom` and `Session::zoom_to`/`shown_zoom`, while the
+  indicator and the remembered zoom use the window's own level. The
+  document's limits (`Session::zoom_limit`, `Image::max_zoom`) are for the
+  page as drawn, so `limit_zoom` divides them by the factor; `Zoom`'s
+  ceiling never goes below 1.0, so at a factor above 1 a graphic may still
+  be asked for beyond its limit, and is drawn at its `max_zoom` instead.
+- A light/dark switch (`adw::StyleManager`'s `dark` or `high-contrast`
+  notify, watched once in `Prefs::watch_theme`) is announced before GTK has
+  recomputed the styles, so `view.color()` still gives the old colour then;
+  `DocWindow::follow_theme` checks it every `THEME_POLL_MS` (at most
+  `THEME_POLL_TRIES` times) and calls `Session::recolor` once it changed.
+- The memory budget travels with `RasterSettings::budget` to the workers
+  (`graphics::zoom_limit_within` refuses a graphic over it) and is part of
+  the formula and image cache keys, since a refusal is cached as an `Err`.
 
 ### Fuzzing
 

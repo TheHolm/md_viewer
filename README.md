@@ -17,10 +17,11 @@ Without a file the window offers an "Open…" button. The Open button in the
 header bar (or Ctrl+O) picks another document, which opens in a new window;
 Ctrl+W closes a window.
 
-Zoom with Ctrl+mouse wheel, Ctrl+plus / Ctrl+minus (Ctrl+0 resets to 100%)
-or a touchpad pinch, from 50% to 300%: text, tables, code, formulas and
-diagrams all grow, and the part you are reading stays in place. The header
-bar shows the zoom when it is not 100% (click it to reset). Nothing is
+Zoom with Ctrl+mouse wheel, Ctrl+plus / Ctrl+minus (Ctrl+0 returns to the
+default zoom, 100% unless changed in Preferences) or a touchpad pinch, from
+50% to 300%: text, tables, code, formulas and diagrams all grow, and the
+part you are reading stays in place. The header bar shows the zoom when it
+is not the default (click it to reset). Nothing is
 drawn larger than ten screens: a document with a very large picture stops
 zooming in where that picture reaches the limit (the zoom then shows
 "(max)"), and a graphic too large even at 100% shows "too large" in its
@@ -110,6 +111,34 @@ Everything is rendered natively in Rust (math with
 [resvg](https://crates.io/crates/resvg)): no browser engine or JavaScript is
 involved. The output is close to KaTeX and mermaid.js but not pixel
 identical.
+
+# Settings
+
+The main menu (the menu button at the right of the header bar) has
+Preferences, also opened with Ctrl+, (comma):
+
+* **Style**: follow the desktop's light/dark preference, or always light or
+  always dark. Formulas are redrawn in the new text colour when it changes.
+* **Default Zoom**: the zoom new windows open at and Ctrl+0 returns to.
+* **Remember Last Zoom**: open new windows at the zoom last used instead.
+* **Same Physical Size on Every Monitor**: scale the whole page by each
+  monitor's pixel density (from the size in millimetres the monitor
+  reports), so it is the same size on a HiDPI laptop and on an external
+  monitor. Off, the page keeps its logical size, as GNOME does. Monitors
+  that report no believable size are left at the logical size.
+* **Memory per Document**: how much memory (in MiB, 128 to 8192, 1024 by
+  default) one document's pictures may hold; pictures far from the view are
+  dropped beyond it and drawn again when scrolled to.
+
+The bottom of the dialog shows the version, the author and the project's
+GitHub address on one line, as plain text (it is not a link, so the viewer
+opens nothing). Changes apply at once to every open window. The settings are kept in
+`$XDG_CONFIG_HOME/md_viewer/settings.ini` (usually
+`~/.config/md_viewer/settings.ini`), created with the defaults on the first
+run. It is a plain key file with a comment for every key, so it can be
+edited by hand; a missing or invalid value takes its default, and a file
+the viewer cannot read is reported on the terminal and left alone. This is
+the only file the viewer ever writes.
 
 # Target platforms
 
@@ -220,10 +249,6 @@ Planned features. Known bugs are listed in `BUGS.md`.
   drawing pixels).
 * Reload a document when it changes on disk.
 * An error popup instead of a message on STDERR for a bad `FILE` argument.
-* Remember the zoom level between runs.
-* An option (possibly a config setting) to keep pictures the same physical
-  size on monitors with different DPI, from the monitor's size in
-  millimetres; today they keep their logical size, as GNOME does.
 * Package as Flatpak and publish on Flathub.
 * Sandbox the parsing and rendering: run it in a separate process of the
   viewer that has no network access and cannot write files or start

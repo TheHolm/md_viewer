@@ -63,3 +63,62 @@ fn cargo_toml_matches_version_file() {
         "Cargo.toml version differs from VERSION; update Cargo.toml to match"
     );
 }
+
+/// The about line names the application, its version, the author and the
+/// full repository address, as plain text (no markup or link).
+#[test]
+fn about_line_has_name_version_and_author() {
+    let line = md_viewer::about_line();
+    assert_eq!(
+        line,
+        format!(
+            "{} v{} · by {} · {}",
+            md_viewer::APP_NAME,
+            version(),
+            md_viewer::AUTHOR,
+            md_viewer::REPO_URL
+        )
+    );
+}
+
+/// The repository link is a plain GitHub web address (not the private
+/// Gitea remote), with no spaces or control characters.
+#[test]
+fn repo_url_is_the_github_page() {
+    let url = md_viewer::REPO_URL;
+    assert!(url.starts_with("https://github.com/"), "{url}");
+    assert!(!url.contains("gitea"), "{url}");
+    assert!(url.chars().all(|c| c.is_ascii_graphic()), "{url}");
+}
+
+/// The repository address and the author agree with the rest of the
+/// project: the README's clone URL names the same GitHub repository, and
+/// the application ID (`io.github.<owner>.<name>`) names the same owner.
+#[test]
+fn repo_url_and_author_agree_with_readme_and_app_id() {
+    let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+        .expect("read README.md");
+    let path = md_viewer::REPO_URL
+        .strip_prefix("https://github.com/")
+        .expect("a GitHub address");
+    assert!(
+        readme.contains(&format!("git@github.com:{path}.git")),
+        "README does not clone {path}"
+    );
+    assert_eq!(
+        md_viewer::APP_ID,
+        format!("io.github.{}", path.replace('/', "."))
+    );
+    assert!(path.starts_with(&format!("{}/", md_viewer::AUTHOR)));
+}
+
+/// The about line is one line of printable text: no newline, no control or
+/// hidden characters, no markup.
+#[test]
+fn about_line_is_one_plain_line() {
+    let line = md_viewer::about_line();
+    assert!(!line.contains('\n'));
+    assert!(!line.chars().any(char::is_control));
+    assert!(!line.contains(['<', '>', '&']));
+    assert_eq!(md_viewer::hidden::display_safe(&line), line);
+}

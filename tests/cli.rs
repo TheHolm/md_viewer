@@ -5,17 +5,35 @@
 //! so those tests always run. Tests that open a window need a display; they
 //! are skipped (and say so) when neither `DISPLAY` nor `WAYLAND_DISPLAY` is
 //! set, so the suite still passes on headless CI.
+//!
+//! Every run gets its own empty configuration folder (`XDG_CONFIG_HOME`),
+//! so the tests never read or write the user's settings, and the settings
+//! file can be checked.
 
+use md_viewer::settings::{config_path, Settings};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// Runs the binary with `args` and waits for it to exit.
+/// The binary, with `config` as its configuration folder.
+fn viewer(config: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_md_viewer"));
+    command.env("XDG_CONFIG_HOME", config);
+    command
+}
+
+/// Runs the binary with `args` (and a fresh configuration folder) and
+/// waits for it to exit.
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_md_viewer"))
-        .args(args)
-        .output()
-        .expect("run md_viewer")
+    let config = tempfile::tempdir().unwrap();
+    run_in(config.path(), args)
+}
+
+/// Runs the binary with `args` and `config` as its configuration folder,
+/// and waits for it to exit.
+fn run_in(config: &Path, args: &[&str]) -> Output {
+    viewer(config).args(args).output().expect("run md_viewer")
 }
 
 /// True if a display is available to open windows on; otherwise prints why
@@ -33,7 +51,10 @@ fn have_display() -> bool {
 /// `--version` prints the program name and the `VERSION` file's version.
 #[test]
 fn version_flag() {
-    let output = run(&["--version"]);
+    let config = tempfile::tempdir().unwrap();
+    let output = run_in(config.path(), &["--version"]);
+    // Handled before GTK starts: no settings file is created.
+    assert!(!config.path().join("md_viewer").exists());
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
@@ -44,7 +65,9 @@ fn version_flag() {
 /// `--help` describes the program and its optional `FILE` argument.
 #[test]
 fn help_flag() {
-    let output = run(&["--help"]);
+    let config = tempfile::tempdir().unwrap();
+    let output = run_in(config.path(), &["--help"]);
+    assert!(!config.path().join("md_viewer").exists());
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("View a Markdown document"), "{help}");
@@ -54,7 +77,9 @@ fn help_flag() {
 /// More than one file is an argument error: usage and status 2.
 #[test]
 fn too_many_arguments() {
-    let output = run(&["a.md", "b.md"]);
+    let config = tempfile::tempdir().unwrap();
+    let output = run_in(config.path(), &["a.md", "b.md"]);
+    assert!(!config.path().join("md_viewer").exists());
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("[FILE]"));
 }
@@ -84,7 +109,14 @@ fn run_and_close(args: &[&str]) {
 
 /// [`run_and_close`], sending SIGTERM after `time` instead.
 fn run_for_and_close(args: &[&str], time: Duration) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_md_viewer"))
+    let config = tempfile::tempdir().unwrap();
+    run_in_and_close(config.path(), args, time);
+}
+
+/// [`run_for_and_close`] with `config` as the configuration folder;
+/// returns what the viewer printed on stderr.
+fn run_in_and_close(config: &Path, args: &[&str], time: Duration) -> String {
+    let mut child = viewer(config)
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -106,6 +138,7 @@ fn run_for_and_close(args: &[&str], time: Duration) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("CRITICAL"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
+    stderr.into_owned()
 }
 
 /// Opens `fixture` (relative to `tests/fixtures`) with `run_and_close`.
@@ -226,4 +259,49 @@ fn oversized_graphics_open() {
         .unwrap();
         run_and_close(&[path.to_str().unwrap()]);
     }
+}
+
+/// With a display, the first run creates the settings file with every key
+/// at its default (and its folder), and the next run leaves it as it is.
+#[test]
+fn first_run_creates_settings() {
+    if !have_display() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let path = config_path(config.path());
+    run_in_and_close(config.path(), &[], Duration::from_secs(3));
+    let text = std::fs::read_to_string(&path).expect("the settings file was created");
+    assert_eq!(text, Settings::default().serialize());
+    run_in_and_close(config.path(), &[], Duration::from_secs(3));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+/// With a display, a hand-written settings file with a bad value is used
+/// (the bad value takes its default), not rewritten, and the viewer opens a
+/// document with it and exits cleanly; a settings file that cannot be read
+/// is reported once and the viewer runs on the defaults.
+#[test]
+fn hand_written_settings_are_used() {
+    if !have_display() {
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let path = config_path(config.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let text = "[view]\ncolor-scheme=dark\ndefault-zoom=150\nremember-zoom=sometimes\nphysical-size=true\n[memory]\nbudget-mib=256\n";
+    std::fs::write(&path, text).unwrap();
+    let document = format!("{}/tests/fixtures/showcase.md", env!("CARGO_MANIFEST_DIR"));
+    let stderr = run_in_and_close(config.path(), &[&document], Duration::from_secs(4));
+    assert!(!stderr.contains("settings"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let stderr = run_in_and_close(config.path(), &[], Duration::from_secs(3));
+    assert_eq!(
+        stderr.matches("cannot read settings file").count(),
+        1,
+        "{stderr}"
+    );
 }

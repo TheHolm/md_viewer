@@ -15,6 +15,7 @@ use md_viewer::graphics::{self, Image, RasterSettings, Rendered};
 use md_viewer::links::{self, Anchors, FileFacts, LinkAction, LinkRanges, Resolved};
 use md_viewer::progressive::{self, Job, Phase, Pool, Progress};
 use md_viewer::search::{self, Matcher, SearchMode, Unit};
+use md_viewer::settings::{self, ColorScheme, Settings};
 use md_viewer::zoom::{self, Zoom};
 use md_viewer::{
     label_text, Align, Block, Diagram, ImageRef, ImageState, Inline, LabelLink, LabelText, Math,
@@ -56,6 +57,18 @@ const POLL_MS: u64 = 16;
 /// How long after the last zoom step graphics are re-rendered, in
 /// milliseconds; until then they are shown stretched.
 const REZOOM_DELAY_MS: u64 = 150;
+
+/// How long after the last change the settings file is saved, in
+/// milliseconds (a pinch or a spin button changes settings many times a
+/// second; the file is written once they settle, and at the latest when the
+/// application quits).
+const SAVE_DELAY_MS: u64 = 500;
+
+/// How often, and how many times, the theme's text colour is checked
+/// after the desktop switches between light and dark (GTK recomputes the
+/// styles on a later frame, not when the switch is announced).
+const THEME_POLL_MS: u64 = 50;
+const THEME_POLL_TRIES: u32 = 20;
 
 /// Styling for the widgets the document is built from (tables, code cards,
 /// diagrams, the loading cover). Colours derive from the theme's text
@@ -142,6 +155,7 @@ fn main() -> glib::ExitCode {
     // also quits cleanly instead of killing the process.
     quit_on_signals(&app);
     app.connect_startup(|app| {
+        load_settings();
         load_css();
         gtk4::Window::set_default_icon_name(APP_ID);
         app.set_accels_for_action("win.open", &["<Control>o"]);
@@ -153,7 +167,10 @@ fn main() -> glib::ExitCode {
         );
         app.set_accels_for_action("win.zoom-out", &["<Control>minus", "<Control>KP_Subtract"]);
         app.set_accels_for_action("win.zoom-reset", &["<Control>0", "<Control>KP_0"]);
+        app.set_accels_for_action("win.preferences", &["<Control>comma"]);
     });
+    // A settings change still waiting to be saved is saved before quitting.
+    app.connect_shutdown(|_| prefs().flush());
     app.connect_activate(move |app| {
         let window = DocWindow::new(app);
         if let Some(file) = &args.file {
@@ -161,6 +178,354 @@ fn main() -> glib::ExitCode {
         }
     });
     app.run_with_args(&[env!("CARGO_PKG_NAME")])
+}
+
+/// Reads the settings file (creating it with the defaults on first run,
+/// see `settings::load_or_create`) and makes it the application's settings.
+/// A file that cannot be read or created is reported on stderr once; the
+/// viewer then runs on the defaults. Run at startup, after the command line
+/// was parsed, so `--help` and `--version` create nothing.
+fn load_settings() {
+    let path = settings::config_path(&glib::user_config_dir());
+    let loaded = settings::load_or_create(&path);
+    if let Some(problem) = &loaded.problem {
+        eprintln!("{}", settings_warning(&path, problem));
+    }
+    prefs().install(loaded.settings, Some(path));
+}
+
+/// The warning printed when the settings file at `path` cannot be read,
+/// created or saved (hidden characters in the path written out).
+fn settings_warning(path: &Path, problem: &str) -> String {
+    format!(
+        "md_viewer: {}: {problem}",
+        md_viewer::hidden::display_safe(&path.display().to_string())
+    )
+}
+
+/// The application's settings, shared by every window (GTK runs on one
+/// thread, so one instance per thread is one per application), where they
+/// are saved, and the windows that follow them.
+#[derive(Default)]
+struct Prefs {
+    /// The current settings.
+    settings: Cell<Settings>,
+    /// The settings file, or `None` to keep the settings in memory only
+    /// (before startup, and in the unit tests, which must never write the
+    /// user's settings).
+    path: RefCell<Option<PathBuf>>,
+    /// A save waiting for changes to settle (see [`SAVE_DELAY_MS`]).
+    save_pending: RefCell<Option<glib::SourceId>>,
+    /// True once a failed save was reported, so it is reported only once.
+    save_failed: Cell<bool>,
+    /// Every window, to apply a changed setting to.
+    windows: RefCell<Vec<Weak<DocWindow>>>,
+    /// True once the light/dark switch is followed (see
+    /// [`Prefs::watch_theme`]).
+    watching_theme: Cell<bool>,
+}
+
+thread_local! {
+    /// The settings of the application running on this thread.
+    static PREFS: Rc<Prefs> = Rc::new(Prefs::default());
+}
+
+/// The application's settings (see [`Prefs`]).
+fn prefs() -> Rc<Prefs> {
+    PREFS.with(Rc::clone)
+}
+
+impl Prefs {
+    /// Takes `settings`, read at startup, saving later changes to `path`
+    /// (none: memory only), and applies the colour scheme.
+    fn install(&self, settings: Settings, path: Option<PathBuf>) {
+        self.settings.set(settings.normalized());
+        self.path.replace(path);
+        apply_color_scheme(settings.color_scheme);
+    }
+
+    /// The current settings.
+    fn get(&self) -> Settings {
+        self.settings.get()
+    }
+
+    /// Adds `window` to the windows that follow changed settings.
+    fn register(&self, window: &Rc<DocWindow>) {
+        let mut windows = self.windows.borrow_mut();
+        windows.retain(|window| window.strong_count() > 0);
+        windows.push(Rc::downgrade(window));
+    }
+
+    /// The windows still open.
+    fn windows(&self) -> Vec<Rc<DocWindow>> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    /// Changes the settings with `change` (values are moved into range),
+    /// applies what changed to every window at once and saves the file
+    /// shortly after. Returns true if anything changed.
+    fn update(&self, change: impl FnOnce(&mut Settings)) -> bool {
+        let old = self.get();
+        let mut new = old;
+        change(&mut new);
+        let new = new.normalized();
+        if new == old {
+            return false;
+        }
+        self.settings.set(new);
+        if new.color_scheme != old.color_scheme {
+            apply_color_scheme(new.color_scheme);
+        }
+        for window in self.windows() {
+            if new.default_zoom != old.default_zoom {
+                window.set_zoom_home(new.default_zoom);
+            }
+            if new.physical_size != old.physical_size {
+                window.update_physical();
+            }
+            if new.budget_mib != old.budget_mib {
+                window.set_budget(new.budget_bytes());
+            }
+        }
+        self.schedule_save();
+        true
+    }
+
+    /// Remembers `level` as the zoom last chosen in any window; it is saved
+    /// only while "remember zoom" is on (otherwise it is only kept in case
+    /// that is switched on).
+    fn note_zoom(&self, level: f64) {
+        let mut settings = self.get();
+        let level = settings::clamp_zoom(level);
+        if settings.last_zoom == level {
+            return;
+        }
+        settings.last_zoom = level;
+        self.settings.set(settings);
+        if settings.remember_zoom {
+            self.schedule_save();
+        }
+    }
+
+    /// Saves the settings once changes have settled for [`SAVE_DELAY_MS`]
+    /// (nothing is saved without a settings file).
+    fn schedule_save(&self) {
+        if self.path.borrow().is_none() {
+            return;
+        }
+        if let Some(pending) = self.save_pending.take() {
+            pending.remove();
+        }
+        let pending = glib::timeout_add_local_once(Duration::from_millis(SAVE_DELAY_MS), || {
+            let prefs = prefs();
+            prefs.save_pending.replace(None);
+            prefs.save_now();
+        });
+        self.save_pending.replace(Some(pending));
+    }
+
+    /// Saves a change still waiting to be saved, now.
+    fn flush(&self) {
+        if let Some(pending) = self.save_pending.take() {
+            pending.remove();
+            self.save_now();
+        }
+    }
+
+    /// Writes the settings file; a failure is reported on stderr the first
+    /// time only.
+    fn save_now(&self) {
+        let Some(path) = self.path.borrow().clone() else {
+            return;
+        };
+        if let Err(error) = settings::save(&path, &self.get()) {
+            if !self.save_failed.replace(true) {
+                let problem = format!("cannot save settings: {error}");
+                eprintln!("{}", settings_warning(&path, &problem));
+            }
+        }
+    }
+
+    /// Follows the desktop (or the colour scheme setting) switching between
+    /// light and dark, or into high contrast: every window draws its
+    /// formulas again in the new text colour (see
+    /// [`DocWindow::follow_theme`]). Connected once, for the first window.
+    fn watch_theme(&self) {
+        if self.watching_theme.replace(true) {
+            return;
+        }
+        let manager = adw::StyleManager::default();
+        let follow = |_: &adw::StyleManager| {
+            for window in prefs().windows() {
+                window.follow_theme();
+            }
+        };
+        manager.connect_dark_notify(follow);
+        manager.connect_high_contrast_notify(follow);
+    }
+}
+
+/// Makes the application light, dark or follow the desktop.
+fn apply_color_scheme(scheme: ColorScheme) {
+    adw::StyleManager::default().set_color_scheme(adw_color_scheme(scheme));
+}
+
+/// libadwaita's name for a colour scheme setting.
+fn adw_color_scheme(scheme: ColorScheme) -> adw::ColorScheme {
+    match scheme {
+        ColorScheme::System => adw::ColorScheme::Default,
+        ColorScheme::Light => adw::ColorScheme::ForceLight,
+        ColorScheme::Dark => adw::ColorScheme::ForceDark,
+    }
+}
+
+/// The Preferences dialog and its rows (kept so the tests can work them;
+/// the application itself only presents the dialog).
+#[cfg_attr(not(test), allow(dead_code))]
+struct PrefsDialog {
+    /// The dialog itself.
+    dialog: adw::PreferencesDialog,
+    /// Light, dark or follow the system.
+    scheme: adw::ComboRow,
+    /// The default zoom, one of the zoom steps.
+    default_zoom: adw::ComboRow,
+    /// Whether new windows open at the zoom last used.
+    remember_zoom: adw::SwitchRow,
+    /// Whether the page keeps its physical size across monitors.
+    physical_size: adw::SwitchRow,
+    /// The memory budget per document, in MiB.
+    budget: adw::SpinRow,
+    /// The footer line: version, author and the GitHub address, as text.
+    about: gtk4::Label,
+}
+
+/// Builds the Preferences dialog showing the current settings; every change
+/// in it applies at once to every window and is saved (see
+/// [`Prefs::update`]).
+fn preferences_dialog() -> PrefsDialog {
+    let current = prefs().get();
+
+    let schemes: Vec<&str> = ColorScheme::ALL
+        .iter()
+        .map(|scheme| scheme.label())
+        .collect();
+    let scheme = adw::ComboRow::builder()
+        .title("Style")
+        .model(&gtk4::StringList::new(&schemes))
+        .selected(
+            ColorScheme::ALL
+                .iter()
+                .position(|scheme| *scheme == current.color_scheme)
+                .unwrap_or(0) as u32,
+        )
+        .build();
+    scheme.connect_selected_notify(|row| {
+        if let Some(scheme) = ColorScheme::ALL.get(row.selected() as usize) {
+            prefs().update(|settings| settings.color_scheme = *scheme);
+        }
+    });
+
+    let steps: Vec<String> = zoom::STEPS
+        .iter()
+        .map(|step| format!("{}%", (step * 100.0).round()))
+        .collect();
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let default_zoom = adw::ComboRow::builder()
+        .title("Default Zoom")
+        .subtitle("New windows open at it; Ctrl+0 returns to it")
+        .model(&gtk4::StringList::new(&steps))
+        .selected(
+            zoom::STEPS
+                .iter()
+                .position(|step| *step == settings::nearest_step(current.default_zoom))
+                .unwrap_or(0) as u32,
+        )
+        .build();
+    default_zoom.connect_selected_notify(|row| {
+        if let Some(step) = zoom::STEPS.get(row.selected() as usize) {
+            prefs().update(|settings| settings.default_zoom = *step);
+        }
+    });
+
+    let remember_zoom = adw::SwitchRow::builder()
+        .title("Remember Last Zoom")
+        .subtitle("Open new windows at the zoom last used instead")
+        .active(current.remember_zoom)
+        .build();
+    remember_zoom.connect_active_notify(|row| {
+        let active = row.is_active();
+        prefs().update(|settings| settings.remember_zoom = active);
+    });
+
+    let physical_size = adw::SwitchRow::builder()
+        .title("Same Physical Size on Every Monitor")
+        .subtitle("Scale the page by each monitor's pixel density, from the size it reports")
+        .active(current.physical_size)
+        .build();
+    physical_size.connect_active_notify(|row| {
+        let active = row.is_active();
+        prefs().update(|settings| settings.physical_size = active);
+    });
+
+    let budget = adw::SpinRow::with_range(
+        f64::from(settings::BUDGET_MIN_MIB),
+        f64::from(settings::BUDGET_MAX_MIB),
+        64.0,
+    );
+    budget.set_title("Memory per Document (MiB)");
+    budget.set_subtitle(
+        "Pictures far from the view are dropped beyond it, and drawn again when scrolled to",
+    );
+    budget.set_digits(0);
+    budget.set_value(f64::from(current.budget_mib));
+    budget.connect_value_notify(|row| {
+        let mib = row.value().round() as i64;
+        prefs().update(|settings| settings.budget_mib = settings::clamp_budget(mib));
+    });
+
+    let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
+    appearance.add(&scheme);
+    let zoom_group = adw::PreferencesGroup::builder().title("Zoom").build();
+    zoom_group.add(&default_zoom);
+    zoom_group.add(&remember_zoom);
+    zoom_group.add(&physical_size);
+    let memory = adw::PreferencesGroup::builder().title("Memory").build();
+    memory.add(&budget);
+    // A quiet footer: the version, the author and where the source is, as
+    // plain text (not a link: the viewer opens nothing).
+    let about = gtk4::Label::builder()
+        .label(md_viewer::about_line())
+        .selectable(true)
+        .css_classes(["dim-label", "caption"])
+        .halign(gtk4::Align::Center)
+        .justify(gtk4::Justification::Center)
+        .wrap(true)
+        .margin_top(12)
+        .build();
+    let footer = adw::PreferencesGroup::new();
+    footer.add(&about);
+    let page = adw::PreferencesPage::new();
+    page.add(&appearance);
+    page.add(&zoom_group);
+    page.add(&memory);
+    page.add(&footer);
+    let dialog = adw::PreferencesDialog::builder()
+        .title("Preferences")
+        .build();
+    dialog.add(&page);
+    PrefsDialog {
+        dialog,
+        scheme,
+        default_zoom,
+        remember_zoom,
+        physical_size,
+        budget,
+        about,
+    }
 }
 
 /// SIGINT and SIGTERM (the same numbers on Linux and FreeBSD).
@@ -590,8 +955,8 @@ struct Session {
     /// The bytes of pixels the graphics on the page hold (see
     /// [`Session::enforce_budget`]).
     held_bytes: Cell<usize>,
-    /// The most bytes of pixels the page may hold: always
-    /// [`graphics::DOCUMENT_BUDGET`], except in tests.
+    /// The most bytes of pixels the page may hold: the memory budget of
+    /// the settings (see [`Session::set_budget`]; tests set their own).
     budget: Cell<usize>,
     /// True while a [`Session::schedule_budget`] run is waiting.
     budget_pending: Cell<bool>,
@@ -1854,6 +2219,48 @@ impl Session {
         true
     }
 
+    /// Follows a change of the theme's text colour to `color` (the desktop
+    /// or the colour scheme setting switched between light and dark):
+    /// formulas are drawn in it, so the graphics drawn (and those waiting
+    /// below the page) are rendered again, and the "memory limit" messages
+    /// are laid out again in the new colour. Does nothing if the colour is
+    /// the one the graphics are drawn in; returns true if it changed.
+    fn recolor(self: &Rc<Self>, color: [u8; 3]) -> bool {
+        let mut settings = self.settings.get();
+        if settings.color == color {
+            return false;
+        }
+        settings.color = color;
+        self.settings.set(settings);
+        for slot in self.slots.borrow().iter().flatten() {
+            if slot.held.get() == Held::Limited {
+                slot.texture
+                    .show_message(self.view.upcast_ref(), DOCUMENT_LIMIT_MESSAGE);
+            }
+        }
+        // A zoom still settling re-renders with these settings shortly.
+        if self.rezoom.borrow().is_none() {
+            self.restart_run();
+        }
+        true
+    }
+
+    /// Sets the memory budget to `bytes` (changed in the settings): a lower
+    /// one drops the graphics farthest from the view, a higher one draws
+    /// again those dropped or held back near it, and graphics rendered from
+    /// now on are refused only above it. Returns true if it changed.
+    fn set_budget(self: &Rc<Self>, bytes: usize) -> bool {
+        if self.budget.get() == bytes {
+            return false;
+        }
+        self.budget.set(bytes);
+        let mut settings = self.settings.get();
+        settings.budget = bytes;
+        self.settings.set(settings);
+        self.schedule_budget();
+        true
+    }
+
     /// Starts a new rendering run with the current settings, cancelling the
     /// one in progress: the graphics already submitted (those on the page
     /// plus those waiting below it) are rendered again, in the order
@@ -2645,16 +3052,19 @@ struct DocWindow {
     toolbar: adw::ToolbarView,
     /// The header bar spinner, shown while a document is still loading.
     spinner: adw::Spinner,
-    /// The header bar's zoom percentage (hidden at 100%); clicking it resets
-    /// the zoom.
+    /// The header bar's zoom percentage (hidden at the default zoom);
+    /// clicking it resets the zoom.
     zoom_indicator: gtk4::Button,
     /// The document shown, or `None` while the window shows the start page.
     document: RefCell<Option<PathBuf>>,
     /// The document being shown, if any.
     session: RefCell<Option<Rc<Session>>>,
     /// The window's zoom; it carries over to the next document opened in
-    /// the window.
+    /// the window. Its home level is the settings' default zoom.
     zoom: Cell<Zoom>,
+    /// The "physical size" factor the page is scaled by on top of the zoom
+    /// (see [`DocWindow::effective_zoom`]): 1.0 unless the setting is on.
+    physical: Cell<f64>,
     /// The zoom level at the start of a pinch gesture.
     pinch_start: Cell<f64>,
     /// The CSS class that applies this window's zoom to its document view.
@@ -2683,7 +3093,10 @@ struct DocWindow {
 impl DocWindow {
     /// Builds and shows a window with the empty start page, and installs
     /// its actions: `win.open` (the header bar button, the start page button
-    /// and Ctrl+O) and the zoom actions, plus Ctrl+scroll and pinch zooming.
+    /// and Ctrl+O), `win.preferences` (the main menu and Ctrl+,) and the
+    /// zoom actions, plus Ctrl+scroll and pinch zooming. The window opens at
+    /// the zoom the settings say (the default zoom, or the last one used)
+    /// and follows changed settings.
     fn new(app: &adw::Application) -> Rc<Self> {
         let open_button = gtk4::Button::builder()
             .icon_name("document-open-symbolic")
@@ -2702,8 +3115,17 @@ impl DocWindow {
             .css_classes(["flat"])
             .visible(false)
             .build();
+        let menu = gio::Menu::new();
+        menu.append(Some("_Preferences"), Some("win.preferences"));
+        let menu_button = gtk4::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Main Menu")
+            .menu_model(&menu)
+            .primary(true)
+            .build();
         let header = adw::HeaderBar::new();
         header.pack_start(&open_button);
+        header.pack_end(&menu_button);
         header.pack_end(&spinner);
         header.pack_end(&zoom_indicator);
         let toolbar = adw::ToolbarView::new();
@@ -2767,6 +3189,9 @@ impl DocWindow {
             })
             .unwrap_or(layout::DEFAULT_FONT_PX);
         let number = WINDOW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let current = prefs().get();
+        let mut zoom = Zoom::with_home(current.default_zoom);
+        zoom.set(current.initial_zoom());
         let this = Rc::new(DocWindow {
             app: app.clone(),
             window,
@@ -2775,7 +3200,8 @@ impl DocWindow {
             zoom_indicator,
             document: RefCell::new(None),
             session: RefCell::new(None),
-            zoom: Cell::new(Zoom::default()),
+            zoom: Cell::new(zoom),
+            physical: Cell::new(1.0),
             pinch_start: Cell::new(1.0),
             zoom_class: format!("md-zoom-{number}"),
             zoom_css: gtk4::CssProvider::new(),
@@ -2794,8 +3220,9 @@ impl DocWindow {
         });
         add_css(
             &this.zoom_css,
-            &zoom::css(&this.zoom_class, base_px, this.zoom.get().level()),
+            &zoom::css(&this.zoom_class, base_px, this.effective_zoom()),
         );
+        this.update_zoom_indicator();
 
         // The open action holds the only strong reference to the window
         // state, so the state lives exactly as long as the window: removing
@@ -2805,6 +3232,16 @@ impl DocWindow {
         let state = this.clone();
         open.connect_activate(move |_, _| choose_file(&state));
         this.window.add_action(&open);
+        let preferences = gio::SimpleAction::new("preferences", None);
+        let state = Rc::downgrade(&this);
+        preferences.connect_activate(move |_, _| {
+            if let Some(state) = state.upgrade() {
+                preferences_dialog().dialog.present(Some(&state.window));
+            }
+        });
+        this.window.add_action(&preferences);
+        prefs().register(&this);
+        prefs().watch_theme();
         this.install_zoom();
         this.install_search();
         this.follow_monitors();
@@ -3019,10 +3456,17 @@ impl DocWindow {
         self.toolbar.add_controller(pinch);
     }
 
+    /// Applies the user's `change` to the zoom (see [`DocWindow::apply_zoom`]),
+    /// remembering the new level as the zoom last used.
+    fn change_zoom(&self, change: impl FnOnce(&mut Zoom) -> bool) {
+        self.apply_zoom(change, true);
+    }
+
     /// Applies `change` to the zoom; if the level changed, resizes the text
     /// and re-renders the document's graphics, keeping the line at the top
-    /// of the window in place.
-    fn change_zoom(&self, change: impl FnOnce(&mut Zoom) -> bool) {
+    /// of the window in place. A change the user made (`by_user`, not the
+    /// document's ceiling or a new default) is remembered in the settings.
+    fn apply_zoom(&self, change: impl FnOnce(&mut Zoom) -> bool, by_user: bool) {
         let mut zoom = self.zoom.get();
         let changed = change(&mut zoom);
         self.zoom.set(zoom);
@@ -3030,42 +3474,147 @@ impl DocWindow {
         if !changed {
             return;
         }
+        if by_user {
+            prefs().note_zoom(zoom.level());
+        }
+        self.show_zoom();
+    }
+
+    /// Resizes the text and the document's graphics to the effective zoom,
+    /// keeping the line at the top of the window in place.
+    fn show_zoom(&self) {
+        let level = self.effective_zoom();
         let session = self.session.borrow().clone();
         if let Some(session) = &session {
             session.hold_anchor();
         }
         self.zoom_css
-            .load_from_string(&zoom::css(&self.zoom_class, self.base_px, zoom.level()));
+            .load_from_string(&zoom::css(&self.zoom_class, self.base_px, level));
         if let Some(session) = session {
-            session.zoom_to(zoom.level() as f32);
+            session.zoom_to(level as f32);
         }
     }
 
+    /// The zoom the page is drawn at: the window's zoom times the
+    /// "physical size" factor (1.0 unless that setting is on).
+    fn effective_zoom(&self) -> f64 {
+        self.zoom.get().level() * self.physical.get()
+    }
+
+    /// Makes `home` the level a zoom reset returns to (the default zoom was
+    /// changed in the settings). A window at the old default moves to the
+    /// new one; one zoomed elsewhere stays.
+    fn set_zoom_home(&self, home: f64) {
+        let mut zoom = self.zoom.get();
+        let at_home = zoom.at_home();
+        zoom.set_home(home);
+        self.zoom.set(zoom);
+        if at_home {
+            self.apply_zoom(Zoom::reset, false);
+        } else {
+            self.update_zoom_indicator();
+        }
+    }
+
+    /// Works the "physical size" factor out again for the monitor the
+    /// window is on (1.0 when the setting is off), see
+    /// [`DocWindow::set_physical`].
+    fn update_physical(&self) {
+        let factor = if prefs().get().physical_size {
+            monitor_factor(&self.window)
+        } else {
+            1.0
+        };
+        self.set_physical(factor);
+    }
+
+    /// Scales the page by `factor` on top of the zoom (the "physical size"
+    /// setting): the text and graphics resize like a zoom (stretched at
+    /// once, sharp shortly after) while the zoom shown stays the same, and
+    /// the ceiling follows, since the document's limits apply to the page
+    /// as drawn. Returns true if the factor changed.
+    fn set_physical(&self, factor: f64) -> bool {
+        let factor = if factor.is_finite() && factor > 0.0 {
+            factor
+        } else {
+            1.0
+        };
+        if (factor - self.physical.get()).abs() < 1e-9 {
+            return false;
+        }
+        self.physical.set(factor);
+        self.show_zoom();
+        let limit = self.session.borrow().as_ref().map(|s| s.zoom_limit.get());
+        if let Some(limit) = limit {
+            self.limit_zoom(limit, true);
+        }
+        true
+    }
+
+    /// Gives the document shown the memory budget of `bytes` (changed in the
+    /// settings), see [`Session::set_budget`].
+    fn set_budget(&self, bytes: usize) {
+        let session = self.session.borrow().clone();
+        if let Some(session) = session {
+            session.set_budget(bytes);
+        }
+    }
+
+    /// Follows a light/dark switch: once GTK has recomputed the styles (on
+    /// a later frame, so the text colour is checked every
+    /// [`THEME_POLL_MS`] up to [`THEME_POLL_TRIES`] times), the document's
+    /// formulas are drawn again in the new text colour (see
+    /// [`Session::recolor`]).
+    fn follow_theme(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let mut tries = 0;
+        glib::timeout_add_local(Duration::from_millis(THEME_POLL_MS), move || {
+            tries += 1;
+            let Some(window) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let session = window.session.borrow().clone();
+            let Some(session) = session else {
+                return glib::ControlFlow::Break;
+            };
+            if session.recolor(text_color(&session.view)) || tries >= THEME_POLL_TRIES {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
     /// Sets the zoom ceiling to `limit`, the largest zoom the document's
-    /// graphics allow; if the window is zoomed in further, it zooms out to
-    /// the ceiling (keeping the line at the top of the window in place),
-    /// unless `keep` is set (after a move to a monitor with another scale),
-    /// in which case the ceiling stops at the current level instead.
+    /// graphics allow (as drawn, so it is divided by the "physical size"
+    /// factor for the window's zoom); if the window is zoomed in further,
+    /// it zooms out to the ceiling (keeping the line at the top of the
+    /// window in place), unless `keep` is set (after a move to a monitor
+    /// with another scale), in which case the ceiling stops at the current
+    /// level instead.
     fn limit_zoom(&self, limit: f64, keep: bool) {
+        let limit = limit / self.physical.get();
         if keep {
             let mut zoom = self.zoom.get();
             zoom.set_ceiling_keeping_level(limit);
             self.zoom.set(zoom);
             self.update_zoom_indicator();
         } else {
-            self.change_zoom(|zoom| zoom.set_ceiling(limit));
+            self.apply_zoom(|zoom| zoom.set_ceiling(limit), false);
         }
     }
 
     /// Re-renders the current document's graphics for the scale and size
     /// limit of the monitor the window is on now, if either changed (see
-    /// [`Session::rescale`]). Only a move from a known monitor keeps the
-    /// zoom level: the window finding its first monitor (the document may
-    /// have started with the fallback size limit) is not a move.
+    /// [`Session::rescale`]), and works the "physical size" factor out
+    /// again for it. Only a move from a known monitor keeps the zoom level:
+    /// the window finding its first monitor (the document may have started
+    /// with the fallback size limit) is not a move.
     fn follow_monitor(&self) {
         if !self.follows_monitor.get() {
             return;
         }
+        self.update_physical();
         let was_on_monitor = self.on_monitor.get();
         let session = self.session.borrow().clone();
         if let Some(session) = session {
@@ -3080,7 +3629,8 @@ impl DocWindow {
         }
     }
 
-    /// Shows the zoom percentage in the header bar, or hides it at 100%.
+    /// Shows the zoom percentage in the header bar, or hides it at the
+    /// default zoom.
     fn update_zoom_indicator(&self) {
         match self.zoom.get().indicator() {
             Some(text) => {
@@ -3369,7 +3919,7 @@ impl DocWindow {
             limit_dirty: Cell::new(false),
             keep_zoom: Cell::new(false),
             held_bytes: Cell::new(0),
-            budget: Cell::new(graphics::DOCUMENT_BUDGET),
+            budget: Cell::new(prefs().get().budget_bytes()),
             budget_pending: Cell::new(false),
             arrivals: Cell::new(0),
             limit_changed,
@@ -3488,20 +4038,16 @@ impl DocWindow {
 
     /// The settings graphics are rendered with for `view`: the window's
     /// text size, the display's (possibly fractional) scale, the theme's
-    /// text colour and the window's zoom.
+    /// text colour, the window's zoom (times the "physical size" factor)
+    /// and the memory budget of the settings.
     fn raster_settings(&self, view: &gtk4::TextView) -> RasterSettings {
-        let color = view.color();
-        let channel = layout::color_channel;
         RasterSettings {
             font_px: self.base_px,
             scale: screen_scale(view),
-            color: [
-                channel(color.red()),
-                channel(color.green()),
-                channel(color.blue()),
-            ],
-            zoom: self.zoom.get().level() as f32,
+            color: text_color(view),
+            zoom: self.effective_zoom() as f32,
             max_px: screen_max_px(view),
+            budget: prefs().get().budget_bytes(),
         }
     }
 
@@ -3834,6 +4380,26 @@ fn screen_scale(widget: &impl IsA<gtk4::Widget>) -> f32 {
     } else {
         1.0
     }
+}
+
+/// The theme's text colour on `widget`, as 8-bit RGB (formulas are drawn
+/// in it).
+fn text_color(widget: &impl IsA<gtk4::Widget>) -> [u8; 3] {
+    let color = widget.color();
+    let channel = layout::color_channel;
+    [
+        channel(color.red()),
+        channel(color.green()),
+        channel(color.blue()),
+    ]
+}
+
+/// The "physical size" factor for the monitor `widget`'s window is on (see
+/// `settings::physical_factor`); 1.0 before the window is on a monitor.
+fn monitor_factor(widget: &impl IsA<gtk4::Widget>) -> f64 {
+    window_monitor(widget).map_or(1.0, |monitor| {
+        settings::physical_factor(monitor.geometry().width(), monitor.width_mm())
+    })
 }
 
 /// The monitor (most of) the window `widget` is in is shown on, if known.
@@ -5965,6 +6531,259 @@ mod tests {
         settle(&session);
         assert!(session.anchors.borrow().lookup("far-away").is_some());
         assert!(session.pending_anchor.borrow().is_none());
+        window.window.close();
+        prefs_checks(app);
+    }
+
+    /// Runs the main loop until `done` is true, failing after `seconds`.
+    fn pump_until(what: &str, seconds: u64, done: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The settings (part of [`gtk_helpers`]): the tests keep them in
+    /// memory only; a new default zoom moves windows at the old one and is
+    /// where new windows open and Ctrl+0 returns; the zoom last chosen by
+    /// the user (not a ceiling) is remembered and new windows open at it
+    /// when asked to; the "physical size" factor scales the page without
+    /// changing the zoom shown and the ceiling follows it; a new budget
+    /// reaches the open document; a light/dark switch redraws formulas in
+    /// the new text colour; the Preferences dialog shows and changes the
+    /// settings; and a change is saved to the settings file.
+    fn prefs_checks(app: &adw::Application) {
+        let prefs = prefs();
+        assert!(prefs.path.borrow().is_none(), "tests never write settings");
+        // The earlier checks zoomed (remembered in `last_zoom`) and changed
+        // nothing else.
+        let unchanged = |settings: Settings| Settings {
+            last_zoom: 1.0,
+            ..settings
+        };
+        assert_eq!(unchanged(prefs.get()), Settings::default());
+        let math = "Formula $x^2 + y^2$ here.\n\n$$\\int_0^1 x\\,dx$$\n";
+        let window = DocWindow::new(app);
+        let session = window.show_document(Path::new("/doc/math.md"), md_viewer::render(math));
+        session.start(window.raster_settings(&session.view));
+        settle(&session);
+        assert_eq!(session.budget.get(), graphics::DOCUMENT_BUDGET);
+        assert_eq!(session.settings.get().budget, graphics::DOCUMENT_BUDGET);
+
+        // The default zoom: windows at the old one follow, Ctrl+0 returns
+        // to it, and the indicator is hidden there.
+        assert!(prefs.update(|settings| settings.default_zoom = 1.5));
+        assert!(!prefs.update(|settings| settings.default_zoom = 1.5));
+        assert!((window.zoom.get().level() - 1.5).abs() < 1e-9);
+        assert!(!window.zoom_indicator.is_visible());
+        assert!((f64::from(session.shown_zoom.get()) - 1.5).abs() < 1e-6);
+        window.change_zoom(Zoom::zoom_in);
+        assert_eq!(window.zoom_indicator.label().as_deref(), Some("175%"));
+        window.change_zoom(Zoom::reset);
+        assert!((window.zoom.get().level() - 1.5).abs() < 1e-9);
+        let second = DocWindow::new(app);
+        assert!((second.zoom.get().level() - 1.5).abs() < 1e-9);
+        assert!(!second.zoom_indicator.is_visible());
+        // A window zoomed elsewhere stays there when the default changes.
+        second.change_zoom(|zoom| zoom.set(0.8));
+        prefs.update(|settings| settings.default_zoom = 1.25);
+        assert!((second.zoom.get().level() - 0.8).abs() < 1e-9);
+        assert_eq!(second.zoom_indicator.label().as_deref(), Some("80%"));
+        assert!((window.zoom.get().level() - 1.25).abs() < 1e-9);
+        second.window.close();
+
+        // The zoom last chosen by the user is remembered; the document's
+        // ceiling lowering it is not a choice.
+        window.change_zoom(|zoom| zoom.set(2.0));
+        assert_eq!(prefs.get().last_zoom, 2.0);
+        assert!(prefs.save_pending.borrow().is_none(), "nothing to save to");
+        window.limit_zoom(1.75, false);
+        assert!((window.zoom.get().level() - 1.75).abs() < 1e-9);
+        assert_eq!(prefs.get().last_zoom, 2.0);
+        assert!((DocWindow::new(app).zoom.get().level() - 1.25).abs() < 1e-9);
+        prefs.update(|settings| settings.remember_zoom = true);
+        let third = DocWindow::new(app);
+        assert!((third.zoom.get().level() - 2.0).abs() < 1e-9);
+        assert_eq!(third.zoom.get().home(), 1.25);
+        third.window.close();
+        prefs.update(|settings| settings.remember_zoom = false);
+        window.limit_zoom(f64::INFINITY, false);
+        window.change_zoom(Zoom::reset);
+        settle(&session);
+
+        // "Physical size": the page is drawn at the zoom times the factor;
+        // the zoom shown stays, and the document's limit (as drawn) is
+        // divided by the factor for the window's ceiling.
+        assert!(window.set_physical(2.0));
+        assert!(!window.set_physical(2.0));
+        assert!((window.zoom.get().level() - 1.25).abs() < 1e-9);
+        assert!((window.effective_zoom() - 2.5).abs() < 1e-9);
+        assert!(!window.zoom_indicator.is_visible());
+        assert!((f64::from(session.shown_zoom.get()) - 2.5).abs() < 1e-6);
+        settle(&session);
+        assert!((session.settings.get().zoom - 2.5).abs() < 1e-6);
+        assert!((window.raster_settings(&session.view).zoom - 2.5).abs() < 1e-6);
+        window.limit_zoom(3.0, false);
+        assert!((window.zoom.get().max() - 1.5).abs() < 1e-9);
+        window.change_zoom(Zoom::zoom_in);
+        window.change_zoom(Zoom::zoom_in);
+        assert!((window.zoom.get().level() - 1.5).abs() < 1e-9);
+        assert_eq!(window.zoom_indicator.label().as_deref(), Some("150% (max)"));
+        window.limit_zoom(f64::INFINITY, false);
+        assert!(window.set_physical(f64::NAN), "not a number is 1.0");
+        assert_eq!(window.physical.get(), 1.0);
+        window.change_zoom(Zoom::reset);
+        // The setting decides whether the monitor's factor applies.
+        prefs.update(|settings| settings.physical_size = true);
+        assert_eq!(window.physical.get(), monitor_factor(&window.window));
+        prefs.update(|settings| settings.physical_size = false);
+        assert_eq!(window.physical.get(), 1.0);
+        window.follows_monitor.set(true);
+        window.follow_monitor();
+        assert_eq!(window.physical.get(), 1.0);
+        window.follows_monitor.set(false);
+        settle(&session);
+
+        // The budget reaches the open document and its next graphics.
+        prefs.update(|settings| settings.budget_mib = 256);
+        assert_eq!(session.budget.get(), 256 * 1024 * 1024);
+        assert_eq!(session.settings.get().budget, 256 * 1024 * 1024);
+        assert_eq!(
+            window.raster_settings(&session.view).budget,
+            256 * 1024 * 1024
+        );
+        assert!(!session.set_budget(256 * 1024 * 1024));
+        settle(&session);
+
+        // Recolouring redraws the formulas once, in the new colour.
+        let original = session.settings.get().color;
+        assert!(session.recolor([1, 2, 3]));
+        assert!(!session.recolor([1, 2, 3]));
+        assert_eq!(session.settings.get().color, [1, 2, 3]);
+        settle(&session);
+        assert!(session.recolor(original));
+        settle(&session);
+        // A switch to dark redraws them in the dark theme's text colour.
+        prefs.update(|settings| settings.color_scheme = ColorScheme::Dark);
+        assert_eq!(
+            adw::StyleManager::default().color_scheme(),
+            adw::ColorScheme::ForceDark
+        );
+        pump_until("formulas follow the dark theme", 10, || {
+            session.settings.get().color != original
+        });
+        assert_eq!(session.settings.get().color, text_color(&session.view));
+        settle(&session);
+        prefs.update(|settings| settings.color_scheme = ColorScheme::System);
+        assert_eq!(
+            adw::StyleManager::default().color_scheme(),
+            adw::ColorScheme::Default
+        );
+        pump_until("formulas follow the light theme", 10, || {
+            session.settings.get().color == original
+        });
+        settle(&session);
+        // A "memory limit" message is laid out again in the new colour.
+        let limited = session.slots.borrow().iter().flatten().next().map(|slot| {
+            slot.held.set(Held::Limited);
+            slot.texture.clone()
+        });
+        let limited = limited.expect("a formula on the page");
+        session.recolor([9, 9, 9]);
+        assert_eq!(limited.message().as_deref(), Some(DOCUMENT_LIMIT_MESSAGE));
+        for slot in session.slots.borrow().iter().flatten() {
+            slot.held.set(Held::Dropped);
+        }
+        session.recolor(original);
+        settle(&session);
+
+        // The Preferences dialog shows the settings and changes them.
+        let rows = preferences_dialog();
+        assert_eq!(rows.scheme.selected(), 0);
+        let step = |level: f64| zoom::STEPS.iter().position(|s| *s == level).unwrap() as u32;
+        assert_eq!(rows.default_zoom.selected(), step(1.25));
+        assert!(!rows.remember_zoom.is_active());
+        assert!(!rows.physical_size.is_active());
+        assert_eq!(rows.budget.value(), 256.0);
+        rows.scheme.set_selected(2);
+        assert_eq!(prefs.get().color_scheme, ColorScheme::Dark);
+        rows.scheme.set_selected(0);
+        assert_eq!(prefs.get().color_scheme, ColorScheme::System);
+        rows.default_zoom.set_selected(step(1.0));
+        assert_eq!(prefs.get().default_zoom, 1.0);
+        assert!((window.zoom.get().level() - 1.0).abs() < 1e-9);
+        rows.remember_zoom.set_active(true);
+        assert!(prefs.get().remember_zoom);
+        rows.remember_zoom.set_active(false);
+        rows.physical_size.set_active(true);
+        assert!(prefs.get().physical_size);
+        rows.physical_size.set_active(false);
+        rows.budget.set_value(1024.0);
+        assert_eq!(prefs.get().budget_mib, 1024);
+        assert_eq!(session.budget.get(), graphics::DOCUMENT_BUDGET);
+        // The footer names the version, author and GitHub address as plain
+        // text, with nothing clickable in it, on the preferences page.
+        assert!(!rows.about.uses_markup());
+        assert!(!rows.about.text().contains('<'));
+        assert!(rows.about.has_css_class("dim-label"));
+        let page = rows
+            .about
+            .ancestor(adw::PreferencesPage::static_type())
+            .expect("the footer is on the preferences page");
+        assert!(!descendants(&page)
+            .iter()
+            .any(|widget| widget.is::<gtk4::LinkButton>()));
+        assert_eq!(rows.about.label(), md_viewer::about_line());
+        assert!(rows
+            .about
+            .text()
+            .contains(&format!("v{}", md_viewer::version())));
+        assert!(rows.about.text().ends_with(md_viewer::REPO_URL));
+        // The main menu offers it, and the action shows it over the window.
+        let menus: Vec<gtk4::MenuButton> = descendants(window.window.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk4::MenuButton>().ok())
+            .filter(|button| button.icon_name().as_deref() == Some("open-menu-symbolic"))
+            .collect();
+        let model = menus[0].menu_model().expect("the main menu");
+        let action = model
+            .item_attribute_value(0, "action", None)
+            .and_then(|value| value.get::<String>());
+        assert_eq!(action.as_deref(), Some("win.preferences"));
+        gtk4::prelude::ActionGroupExt::activate_action(&window.window, "preferences", None);
+        let shown = window.window.visible_dialog().expect("the dialog is shown");
+        assert!(shown.is::<adw::PreferencesDialog>());
+        shown.force_close();
+        settle(&session);
+        assert_eq!(unchanged(prefs.get()), Settings::default());
+
+        // With a settings file, a change is saved once changes settle, or
+        // at once when flushed (as at quit); a failed save is reported once.
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = settings::config_path(dir.path());
+        prefs.path.replace(Some(path.clone()));
+        prefs.update(|settings| settings.remember_zoom = true);
+        assert!(prefs.save_pending.borrow().is_some());
+        pump_until("the settings are saved", 5, || path.exists());
+        assert!(settings::load_or_create(&path).settings.remember_zoom);
+        window.change_zoom(|zoom| zoom.set(1.1));
+        prefs.flush();
+        assert!(prefs.save_pending.borrow().is_none());
+        assert_eq!(settings::load_or_create(&path).settings.last_zoom, 1.1);
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, "x").expect("write");
+        prefs.path.replace(Some(blocked.join("settings.ini")));
+        prefs.update(|settings| settings.remember_zoom = false);
+        prefs.flush();
+        assert!(prefs.save_failed.get());
+        prefs.path.replace(None);
+        prefs.save_failed.set(false);
+        prefs.update(|settings| *settings = Settings::default());
+        assert!(prefs.save_pending.borrow().is_none());
+        assert!(settings_warning(Path::new("/a\u{202e}b"), "x").contains("<U+202E>"));
         window.window.close();
     }
 }
