@@ -17,6 +17,9 @@ Background on the rendering crates is in `NOTES.md`.
   the fallback source.
 - Table cells containing math or images do not wrap (they are a row of labels
   and pictures, not one wrapping label).
+- A right click on a table cell (a selectable `GtkLabel`) pops up GTK's own
+  context menu (Copy, Select All), which is not wanted; it should be
+  suppressed or replaced by the viewer's own behaviour.
 - A graphic still missing after one second (`progressive::STALL_MS`) goes
   on the page as a spinner of a guessed size (one or two text lines
   square), so the page below it moves when the graphic arrives; until then
