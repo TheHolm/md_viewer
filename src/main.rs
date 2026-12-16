@@ -399,6 +399,8 @@ struct PrefsDialog {
     physical_size: adw::SwitchRow,
     /// The memory budget per document, in MiB.
     budget: adw::SpinRow,
+    /// The footer line: version, author and the GitHub address, as text.
+    about: gtk4::Label,
 }
 
 /// Builds the Preferences dialog showing the current settings; every change
@@ -493,10 +495,24 @@ fn preferences_dialog() -> PrefsDialog {
     zoom_group.add(&physical_size);
     let memory = adw::PreferencesGroup::builder().title("Memory").build();
     memory.add(&budget);
+    // A quiet footer: the version, the author and where the source is, as
+    // plain text (not a link: the viewer opens nothing).
+    let about = gtk4::Label::builder()
+        .label(md_viewer::about_line())
+        .selectable(true)
+        .css_classes(["dim-label", "caption"])
+        .halign(gtk4::Align::Center)
+        .justify(gtk4::Justification::Center)
+        .wrap(true)
+        .margin_top(12)
+        .build();
+    let footer = adw::PreferencesGroup::new();
+    footer.add(&about);
     let page = adw::PreferencesPage::new();
     page.add(&appearance);
     page.add(&zoom_group);
     page.add(&memory);
+    page.add(&footer);
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
         .build();
@@ -508,6 +524,7 @@ fn preferences_dialog() -> PrefsDialog {
         remember_zoom,
         physical_size,
         budget,
+        about,
     }
 }
 
@@ -6707,6 +6724,24 @@ mod tests {
         rows.budget.set_value(1024.0);
         assert_eq!(prefs.get().budget_mib, 1024);
         assert_eq!(session.budget.get(), graphics::DOCUMENT_BUDGET);
+        // The footer names the version, author and GitHub address as plain
+        // text, with nothing clickable in it, on the preferences page.
+        assert!(!rows.about.uses_markup());
+        assert!(!rows.about.text().contains('<'));
+        assert!(rows.about.has_css_class("dim-label"));
+        let page = rows
+            .about
+            .ancestor(adw::PreferencesPage::static_type())
+            .expect("the footer is on the preferences page");
+        assert!(!descendants(&page)
+            .iter()
+            .any(|widget| widget.is::<gtk4::LinkButton>()));
+        assert_eq!(rows.about.label(), md_viewer::about_line());
+        assert!(rows
+            .about
+            .text()
+            .contains(&format!("v{}", md_viewer::version())));
+        assert!(rows.about.text().ends_with(md_viewer::REPO_URL));
         // The main menu offers it, and the action shows it over the window.
         let menus: Vec<gtk4::MenuButton> = descendants(window.window.upcast_ref())
             .into_iter()

@@ -130,7 +130,9 @@ Preferences, also opened with Ctrl+, (comma):
   default) one document's pictures may hold; pictures far from the view are
   dropped beyond it and drawn again when scrolled to.
 
-Changes apply at once to every open window. The settings are kept in
+The bottom of the dialog shows the version, the author and the project's
+GitHub address on one line, as plain text (it is not a link, so the viewer
+opens nothing). Changes apply at once to every open window. The settings are kept in
 `$XDG_CONFIG_HOME/md_viewer/settings.ini` (usually
 `~/.config/md_viewer/settings.ini`), created with the defaults on the first
 run. It is a plain key file with a comment for every key, so it can be

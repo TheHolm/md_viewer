@@ -23,6 +23,9 @@ section for the GitHub Release body.
   - **Memory per Document**: how much memory one document's pictures may
     hold (128 MiB to 8 GiB; 1 GiB as before by default).
   Changes apply at once to every open window.
+- The bottom of the Preferences dialog quietly shows the application's
+  version, the author and the project's GitHub address, as plain text on
+  one dimmed line (for example `MD Viewer v0.10.0 · by TheHolm · https://...`).
 - The settings are saved in `~/.config/md_viewer/settings.ini`
   (`$XDG_CONFIG_HOME`), created with the defaults on the first run. It can
   be edited by hand: every key has a comment, a missing or invalid value
@@ -56,6 +59,10 @@ section for the GitHub Release body.
   `adw::StyleManager`'s `dark`/`high-contrast` notify, once GTK has
   recomputed the text colour) and `Session::set_budget`. Only zoom changes
   the user makes are remembered, not a document's ceiling.
+- `md_viewer::{AUTHOR, REPO_URL, about_line}` feed a footer group at the
+  bottom of the Preferences dialog: one dimmed, selectable `gtk4::Label` of
+  plain text (no markup, nothing clickable). Tests in `tests/version.rs`
+  and `prefs_checks`.
 - Tests: `tests/settings.rs`; home-level zoom tests; budget tests in
   `tests/graphics.rs`; `tests/cli.rs` runs every child with its own
   `XDG_CONFIG_HOME` and checks the file is created on first run, left alone

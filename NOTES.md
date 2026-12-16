@@ -308,7 +308,11 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   `SAVE_DELAY_MS` after the last change and at `shutdown` (`flush`). The
   Preferences dialog (`preferences_dialog`, an `adw::PreferencesDialog`,
   `win.preferences`, Ctrl+, and the header bar's main menu) changes them
-  through `Prefs::update`.
+  through `Prefs::update`. Its footer (`about_line`, `AUTHOR`, `REPO_URL`
+  from `lib.rs`) is one dimmed, selectable `gtk4::Label` of plain text, with
+  the address written out rather than linked (a `LinkButton` sits on its own
+  line and the viewer opens nothing). The address is GitHub's; `origin` is a
+  private Gitea server and must not appear in the code.
 - `src/zoom.rs` (`md_viewer::zoom`) - zoom levels (`STEPS`, 50%-300%),
   `Zoom` (step in/out, reset to its `home` level, free `set` for pinches, `scroll` accumulating
   wheel clicks and stopping at the ends, the document's `ceiling` that every
