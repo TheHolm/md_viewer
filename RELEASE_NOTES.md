@@ -6,6 +6,59 @@ changes** summary (what also appears in the GitHub Release body) and a
 added at the top. `scripts/extract-release-notes.sh` prints just one release's
 section for the GitHub Release body.
 
+## v0.10.1 — Tables
+
+### User-facing changes
+
+- Fixed links in table cells: the clickable area, pointer cursor and
+  tooltip were at the top of the cell instead of over the link text
+  whenever the row was taller than the text (for example next to a cell
+  that wraps onto several lines), and clicking a link did nothing at all.
+  A link now opens when the mouse button is released over it, provided the
+  click selected nothing; dragging from a link selects text as in any other
+  cell, and the pointer stays a hand over the link after a click.
+
+- Tables now use the width of the window to get shorter: a cell wraps
+  only as much as the window requires, instead of at about 40 characters,
+  and the table follows the window as it is resized (wider windows
+  unwrap cells, narrower ones wrap them more). A table never gets wider
+  than it needs to lose height, and a small table is not stretched.
+- A drag that starts anywhere in a table cell (its padding, or the empty
+  space beside or below its text) now selects the cell's text, so all of a
+  cell can be selected.
+- A window with a wide table or code block can be made narrower again
+  (it was stuck at about its widest width).
+
+### Details
+
+- Table width: `layout::table_fit` takes the table's narrowest and
+  natural widths and a `height_at(width)` measure, starts from the
+  natural width capped at the window and binary-searches for the
+  narrowest width with the same height. `Resizable` caches the result per
+  table until the view width or the table's measured widths change. The
+  cells' 40-character cap (`CELL_WRAP_CHARS`) is gone.
+- Cell selection: the cell's padding moved from the frame (`.md-cell`) to
+  the label (`.md-cell-text > label`), which now fills the cell, as GTK
+  only starts a selection on the label itself.
+- Window width: the document scroller's horizontal policy is `External`
+  (was `Never`, which made the window's minimum the widest widget), and
+  `Resizable` is sized from the scroller's width.
+- `label_link_at` gave the pointer position, which is relative to the label
+  widget, straight to the label's Pango layout. A label stretched by its
+  row draws the layout at an offset (`Label::layout_offsets`, from its
+  alignment), so the hit zone was shifted by that offset. The offset is
+  now subtracted first. Click, cursor and tooltip share the function, so
+  all three are fixed.
+- A table cell is a selectable `GtkLabel`, whose own click gesture claims
+  every press and so cancelled the `GestureClick` the viewer put on it. The
+  click is now watched by a capture-phase `EventControllerLegacy`, which sees
+  the button events without claiming them. The press remembers the link
+  under it; once the label has handled the release, the link opens if the
+  release is on the same link and nothing is selected
+  (`label_click_target`, `layout::link_click_completes`). The pointer cursor
+  is set again afterwards, because the label resets it to the text cursor
+  when pressed.
+
 ## v0.10.0 — Settings and a Preferences dialog
 
 ### User-facing changes

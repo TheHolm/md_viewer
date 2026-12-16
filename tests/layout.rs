@@ -4,7 +4,7 @@
 use md_viewer::layout::{
     align_fraction, available_width, cell_classes, color_channel, diagram_size, distance_from_view,
     font_size_px, heading_scale, math_rise, needs_more, pango_channel, pango_color, percent_alpha,
-    refresh_delay, spinner_size, table_size, text_zoom_limit, DIAGRAM_PADDING, DOCUMENT_MARGIN,
+    refresh_delay, spinner_size, table_fit, text_zoom_limit, DIAGRAM_PADDING, DOCUMENT_MARGIN,
     FRONTIER_LOOKAHEAD, IDLE_FRAMES, KEEP_SCREENS, MIN_DIAGRAM_WIDTH, MIN_TABLE_WIDTH,
 };
 use md_viewer::Align;
@@ -52,17 +52,72 @@ fn available_width_has_a_floor() {
     assert_eq!(available_width(50), MIN_TABLE_WIDTH);
 }
 
-/// A table that fits keeps its natural width and height.
-#[test]
-fn table_size_fits() {
-    assert_eq!(table_size(300, 120, 800), (300, 120));
+/// Text of `chars` characters in a table, wrapped as the grid would: lines
+/// of at most `width` (one character is one pixel), words of 10, so the
+/// narrowest is 10 and one line is `chars`. The height is 20 per line.
+fn wrapped_height(chars: i32, width: i32) -> i32 {
+    let words = chars / 10;
+    let per_line = (width / 10).max(1);
+    20 * ((words + per_line - 1) / per_line)
 }
 
-/// A table wider than the view is capped at the available width (it scrolls
-/// horizontally) and keeps its height.
+/// A small table keeps its natural width and height: it is not stretched
+/// to the window.
 #[test]
-fn table_size_capped() {
-    assert_eq!(table_size(5000, 60, 800), (available_width(800), 60));
+fn table_fit_does_not_stretch_a_small_table() {
+    let (size, table) = table_fit(10, 300, 1200, |w| wrapped_height(300, w));
+    assert_eq!(size, (300, 20));
+    assert_eq!(table, 300);
+}
+
+/// A long cell uses the room to lose height, but not a pixel more than
+/// that: 600 characters is 60 words of 10, so the width is the narrowest
+/// one that gives the height the window allows, however wide the window.
+#[test]
+fn table_fit_takes_only_the_width_that_saves_height() {
+    let height = |w| wrapped_height(600, w);
+    // A wide window: everything on one line, and no wider.
+    let (size, table) = table_fit(10, 600, 5000, height);
+    assert_eq!((size, table), ((600, 20), 600));
+    // 260 available: 26 words a line is 3 lines, which 20 words a line
+    // (200 wide) gives as well, so the table is 200 wide, not 260.
+    let (size, table) = table_fit(10, 600, 300, height);
+    assert_eq!((size, table), ((200, 60), 200));
+    // 360 available: 2 lines, which 30 words a line (300) gives too.
+    let (size, table) = table_fit(10, 600, 400, height);
+    assert_eq!((size, table), ((300, 40), 300));
+}
+
+/// When extra width does not reduce the height, it is not used.
+#[test]
+fn table_fit_stops_widening_when_the_height_stops_falling() {
+    // Tall until 200 wide, then one step down, then flat.
+    let height = |w: i32| if w < 200 { 80 } else { 40 };
+    let ((size, h), table) = table_fit(10, 900, 5000, height);
+    assert_eq!((size, h, table), (200, 40, 200));
+}
+
+/// A table whose narrowest layout is wider than the view keeps that width
+/// (it scrolls) while the scroller is capped at the available width.
+#[test]
+fn table_fit_scrolls_when_the_minimum_is_too_wide() {
+    let ((size, h), table) = table_fit(900, 1500, 500, |_| 40);
+    assert_eq!(table, 900);
+    assert_eq!((size, h), (available_width(500), 40));
+}
+
+/// A narrow or unallocated view never takes a table below its minimum.
+#[test]
+fn table_fit_never_goes_below_the_minimum() {
+    let (_, table) = table_fit(120, 400, 0, |w| wrapped_height(400, w));
+    assert!(table >= 120);
+}
+
+/// A minimum above the natural width (a measuring quirk) is clamped.
+#[test]
+fn table_fit_clamps_a_minimum_above_the_natural_width() {
+    let (_, table) = table_fit(500, 300, 1000, |_| 20);
+    assert_eq!(table, 300);
 }
 
 /// A diagram that fits is shown at its natural size, never scaled up.
@@ -380,4 +435,17 @@ fn pending_size_is_lines_of_text() {
     assert_eq!(pending_size(10.0, 1.0, 1.0), 10.0 * LINE_HEIGHT);
     assert_eq!(pending_size(10.0, 2.0, 2.0), 40.0 * LINE_HEIGHT);
     assert_eq!(pending_size(15.0, 0.5, 2.0), 15.0 * LINE_HEIGHT);
+}
+
+/// A link click needs a press and a release on the same link with nothing
+/// selected: a drag that selects, or that ends elsewhere, does not open it.
+#[test]
+fn link_click_completes_only_on_the_same_link_with_no_selection() {
+    use md_viewer::layout::link_click_completes as completes;
+    assert!(completes(Some("a.md"), Some("a.md"), false));
+    assert!(!completes(Some("a.md"), Some("a.md"), true));
+    assert!(!completes(Some("a.md"), Some("b.md"), false));
+    assert!(!completes(Some("a.md"), None, false));
+    assert!(!completes(None, Some("a.md"), false));
+    assert!(!completes(None, None, false));
 }

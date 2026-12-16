@@ -15,6 +15,11 @@ Background on the rendering crates is in `NOTES.md`.
 - mathra silently accepts unknown LaTeX commands (they come out invisible,
   with no error), so a misspelled command is neither reported nor shown as
   the fallback source.
+- Table cells containing math or images are not one label filling the cell,
+  so a drag that starts in their padding or empty space selects nothing
+  (text cells select from anywhere).
+- A text selection cannot run from one table cell into the next: each cell
+  is its own widget.
 - Table cells containing math or images do not wrap (they are a row of labels
   and pictures, not one wrapping label).
 - A right click on a table cell (a selectable `GtkLabel`) pops up GTK's own
@@ -151,6 +156,15 @@ Background on the rendering crates is in `NOTES.md`.
   hand; the GUI unit tests drive a stalled block by hand (forcing it,
   delivering a late result and a late failure) and `Pool::rescue` is
   unit-tested with a job that blocks.
+
+- Real clicks on a table cell's link (press, drag, release through GTK's
+  event dispatch) cannot be synthesised by the tests; the decision logic
+  (`label_click_target`, `layout::link_click_completes`) is tested, but the
+  event controller itself and `event_label_point` are not (GTK has no
+  public way to construct a button event). The clicks were checked by hand
+  with `xdotool` on Xvfb (a click opens, a drag selects and opens nothing,
+  a click after a selection opens); the pointer cursor after a click is
+  only checked by hand.
 
 - The link confirmation dialog's "Open Anyway" (which hands the file or
   URL to its default application) is not exercised by the tests, to launch

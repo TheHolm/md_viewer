@@ -126,7 +126,9 @@ run there; runtime verification on a real FreeBSD system is a manual step.
     buffer offset) so a re-render can replace it.
   - Anchored widgets only get their minimum size, so `Resizable` (run from
     a tick callback) sizes them from their content and the view width:
-    tables at their natural width capped to the view (wider ones scroll),
+    tables at the narrowest width that gives the least height, within the
+    view and never wider than every cell on one line (`layout::table_fit`,
+    cached per table; one that cannot fit scrolls),
     code cards as wide as the view minus their indent, diagrams and
     standalone images scaled down to fit.
   - Zoom (`md_viewer::zoom`): `win.zoom-in`/`zoom-out`/`zoom-reset`
@@ -495,8 +497,13 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   `[ ] `.
 - Tables are `Block::Table`s shown as grid widgets: bold, shaded header row,
   striped body rows, per-column alignment, inline styles kept in cells, long
-  cells word-wrapped at about 40 characters, rows padded to the same column
-  count. A table wider than the window scrolls horizontally.
+  cells word-wrapped to the table's width (see `layout::table_fit`: the room
+  of the window is used to cut the table's height, never more, and a small
+  table is not stretched), rows padded to the same column count. A table
+  that cannot fit even with every cell wrapped as far as its longest word
+  scrolls horizontally. A text cell's label fills the whole cell (the
+  padding is the label's, `.md-cell-text`), so a drag starting anywhere in
+  the cell selects its text.
 - Math: `$…$` is inline, `$$…$$` is display math on its own centred line
   (inline inside a table cell). Only the dollar syntax is supported, not
   `\(…\)` or `\[…\]`. A lone `$`, `\$` and dollars in code are text.
@@ -721,6 +728,36 @@ Things learned the hard way; add to this list when you learn another.
   `keydown ctrl click 4 keyup ctrl` zooms in, `key ctrl+0`); combine with
   `import` screenshots. The automated tests cannot press keys, so zoom and
   the copy button are checked this way.
+- Hit-testing a `GtkLabel`'s Pango layout (`label_link_at`): the pointer
+  position is in widget coordinates, but a label larger than its text (a
+  table cell stretched by a taller neighbour in its row, `yalign` 0.5 by
+  default) draws the layout at `Label::layout_offsets`; subtract them
+  first, or the clickable zone, pointer cursor and tooltip sit at the
+  label's top left instead of over the text. The offsets are only
+  meaningful once the label is allocated, so a test must put it in a window
+  and wait for a size.
+- A widget's coordinate space in GTK 4 starts at its content box (CSS
+  padding is already taken off): event positions and `Label::layout_offsets`
+  agree, so a label with padding (the table cells' text labels) needs no
+  padding added in `label_link_at`; a hit test that does adds it twice.
+- The document's horizontal scroll policy is `External`, not `Never`: with
+  `Never` the window's minimum width is the widest anchored widget, so a
+  table or code card fitted to the window (`Resizable`, from
+  `scrolled.width()`, not the view's width, which cannot get narrower than
+  its children) kept the window from getting narrower. The window's own
+  minimum is then the header bar's (about 480 px).
+- A selectable `GtkLabel` (the table cells) claims every press with its own
+  exclusive click gesture, which cancels any other gesture on it, so a
+  `GestureClick` there never fires on a real click (emitting its signals in
+  a test hides this). Cell links are watched with a capture-phase
+  `EventControllerLegacy` (`make_label_clickable`), which sees the button
+  events without claiming them, so selection by dragging still works: the
+  press remembers the link, and the click completes in an idle callback
+  after the label has handled the release (a plain click then leaves
+  nothing selected; a drag leaves a selection and opens nothing). Event
+  positions are surface coordinates (`event_label_point`). The label sets
+  the "text" cursor on press, so the pointer cursor is set again afterwards.
+  A double click opens the link on its first click (then selects a word).
 - Link safety (`links::link_action`, `local_file_risk`, `mail_risk`,
   `web_risk`, `link_tooltip`): `http`/`https` go to the browser (a remote
   `.md` too: the viewer never fetches), `mailto:` to the mail client, local

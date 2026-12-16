@@ -57,6 +57,19 @@ pub fn opens_link(presses: i32) -> bool {
     presses == 1
 }
 
+/// Whether a primary-button click on a selectable label completes a link
+/// click: it was pressed on the link `pressed` (its destination, `None`
+/// off a link), released on the link `released`, the same one, and the
+/// press-and-release left nothing selected. A drag that selects text, or one
+/// that ends on another link or off the link, is not a click.
+pub fn link_click_completes(
+    pressed: Option<&str>,
+    released: Option<&str>,
+    has_selection: bool,
+) -> bool {
+    !has_selection && pressed.is_some() && pressed == released
+}
+
 /// How long the copy button of a code card shows its check mark after
 /// copying, in milliseconds.
 pub const COPY_FEEDBACK_MS: u64 = 1500;
@@ -91,14 +104,46 @@ pub fn available_width(view_width: i32) -> i32 {
     (view_width - 2 * DOCUMENT_MARGIN - 8).max(MIN_TABLE_WIDTH)
 }
 
-/// The size to request for a table scroller: the table's natural width
-/// capped at the available width (a wider table scrolls horizontally), and
-/// the table's height at its natural width.
-pub fn table_size(natural_width: i32, natural_height: i32, view_width: i32) -> (i32, i32) {
-    (
-        natural_width.min(available_width(view_width)),
-        natural_height,
-    )
+/// The size to request for a table scroller, and the width its table is laid
+/// out at, for a view `view_width` wide. `minimum` and `natural` are the
+/// table's narrowest width (every cell wrapped as far as its longest word
+/// allows) and its widest useful one (every cell on one line), and
+/// `height_at(width)` is the table's height when laid out `width` wide.
+///
+/// The table uses the room to cut its height, and never more than that:
+/// it starts from the natural width capped at the available width (a small
+/// table keeps its natural width and is not stretched), then takes the
+/// narrowest width, at least `minimum`, that is no taller. A table that
+/// still does not fit scrolls horizontally: the scroller is capped at the
+/// available width while the table keeps the returned width.
+///
+/// Returns `((scroller width, height), table width)`.
+pub fn table_fit(
+    minimum: i32,
+    natural: i32,
+    view_width: i32,
+    mut height_at: impl FnMut(i32) -> i32,
+) -> ((i32, i32), i32) {
+    let available = available_width(view_width);
+    let minimum = minimum.min(natural.max(1));
+    let widest = natural.min(available).max(minimum);
+    let height = height_at(widest);
+    let (mut low, mut high) = (minimum, widest);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if height_at(middle) <= height {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    // Wrapping is not strictly monotonic: keep the answer only if it holds.
+    let width = if height_at(low) <= height {
+        low
+    } else {
+        widest
+    };
+    ((width.min(available), height), width)
 }
 
 /// The width of a code card nested `indent` levels deep in a view

@@ -47,9 +47,6 @@ const SEARCH_CURRENT_RGB: (u8, u8, u8) = (255, 145, 0);
 /// background, readable in both themes).
 const SEARCH_TEXT_RGB: (u8, u8, u8) = (0, 0, 0);
 
-/// Roughly how many characters wide a table cell grows before its text wraps.
-const CELL_WRAP_CHARS: i32 = 40;
-
 /// How often rendered graphics are collected from the workers while a
 /// document loads, in milliseconds (about once a frame).
 const POLL_MS: u64 = 16;
@@ -80,9 +77,14 @@ const CSS: &str = r#"
   border-radius: 6px;
 }
 .md-cell {
-  padding: 6px 10px;
   border-right: 1px solid alpha(currentColor, 0.15);
   border-bottom: 1px solid alpha(currentColor, 0.15);
+}
+.md-cell:not(.md-cell-text) {
+  padding: 6px 10px;
+}
+.md-cell-text > label {
+  padding: 6px 10px;
 }
 .md-cell.md-last-column {
   border-right: none;
@@ -591,9 +593,9 @@ fn load_css() {
 /// font and zoom changes.
 #[derive(Default)]
 struct Resizable {
-    /// The horizontal scrollers around tables, sized to the table's natural
-    /// width but never wider than the view.
-    tables: RefCell<Vec<gtk4::ScrolledWindow>>,
+    /// The horizontal scrollers around tables, with the last fit worked out
+    /// for each (see [`layout::table_fit`]).
+    tables: RefCell<Vec<(gtk4::ScrolledWindow, Cell<Option<TableFit>>)>>,
     /// Pictures (diagrams and standalone images) with their natural logical
     /// size (at the current zoom); scaled down (keeping the aspect ratio) when
     /// the view is narrower.
@@ -602,22 +604,53 @@ struct Resizable {
     codes: RefCell<Vec<(gtk4::Box, usize)>>,
 }
 
+/// What a table's size was worked out from, and the result, so the search
+/// for the narrowest width that gives the least height runs again only when
+/// the view or the table's content (its narrowest and widest layouts)
+/// changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TableFit {
+    /// The view width the fit is for.
+    view_width: i32,
+    /// The table's narrowest width, wrapped as far as it goes.
+    minimum: i32,
+    /// The table's width with every cell on one line.
+    natural: i32,
+    /// The scroller's size and the width the table is laid out at.
+    result: ((i32, i32), i32),
+}
+
 impl Resizable {
     /// Re-sizes every registered widget for a view `width` pixels wide;
     /// returns true if any size changed.
     fn update(&self, width: i32) -> bool {
         let mut changed = false;
-        for scroller in self.tables.borrow().iter() {
+        for (scroller, fit) in self.tables.borrow().iter() {
             let Some(grid) = scroller.child() else {
                 continue;
             };
-            let natural = grid.measure(gtk4::Orientation::Horizontal, -1).1;
-            // The grid always gets its natural width inside the scroller;
-            // the scroller is capped at the space available, and a wider
-            // table scrolls horizontally (libadwaita's scrollbars overlay
-            // the content, so no extra height is needed for them).
-            let height = grid.measure(gtk4::Orientation::Vertical, natural).1;
-            let size = layout::table_size(natural, height, width);
+            let (minimum, natural, _, _) = grid.measure(gtk4::Orientation::Horizontal, -1);
+            let cached = fit.get().filter(|fit| {
+                (fit.view_width, fit.minimum, fit.natural) == (width, minimum, natural)
+            });
+            let result = cached.map_or_else(
+                || {
+                    // The table takes the room that cuts its height, and
+                    // no more; a table too wide for the view scrolls.
+                    let result = layout::table_fit(minimum, natural, width, |at| {
+                        grid.measure(gtk4::Orientation::Vertical, at).1
+                    });
+                    fit.set(Some(TableFit {
+                        view_width: width,
+                        minimum,
+                        natural,
+                        result,
+                    }));
+                    result
+                },
+                |fit| fit.result,
+            );
+            let (size, _table_width) = result;
             if scroller.size_request() != size {
                 scroller.set_size_request(size.0, size.1);
                 changed = true;
@@ -1278,7 +1311,7 @@ impl Session {
                 self.view.scroll_to_iter(&mut iter, 0.15, true, 0.0, 0.3);
             }
         }
-        self.resizable.update(self.view.width());
+        self.resizable.update(self.scrolled.width());
         self.request_refresh();
     }
 
@@ -1388,11 +1421,14 @@ impl Session {
             return;
         }
         let weak = self.weak_self.borrow().clone();
-        self.view.add_tick_callback(move |view, _| {
+        self.view.add_tick_callback(move |_, _| {
             let Some(session) = weak.as_ref().and_then(Weak::upgrade) else {
                 return glib::ControlFlow::Break;
             };
-            let resized = session.resizable.update(view.width());
+            // The scroller's width, not the view's: the view cannot be
+            // narrower than the widgets anchored in it, so it would never
+            // show the window getting narrower.
+            let resized = session.resizable.update(session.scrolled.width());
             session.keep_anchor();
             let busy = resized || session.anchor.borrow().is_some();
             let idle = if busy {
@@ -1740,7 +1776,10 @@ impl Session {
                 let widget = self.table_widget(table, offset);
                 let anchor = buffer.create_child_anchor(&mut buffer.end_iter());
                 self.view.add_child_at_anchor(&widget, &anchor);
-                self.resizable.tables.borrow_mut().push(widget);
+                self.resizable
+                    .tables
+                    .borrow_mut()
+                    .push((widget, Cell::new(None)));
             }
             Block::Mermaid(diagram) => self.insert_diagram(diagram),
             Block::Code(code) => self.insert_code(code),
@@ -2018,10 +2057,10 @@ impl Session {
         }) {
             return self.rich_cell_widget(cell, alignment, classes, offset);
         }
-        let (halign, justify) = match alignment {
-            Align::None | Align::Left => (gtk4::Align::Start, gtk4::Justification::Left),
-            Align::Center => (gtk4::Align::Center, gtk4::Justification::Center),
-            Align::Right => (gtk4::Align::End, gtk4::Justification::Right),
+        let justify = match alignment {
+            Align::None | Align::Left => gtk4::Justification::Left,
+            Align::Center => gtk4::Justification::Center,
+            Align::Right => gtk4::Justification::Right,
         };
         let content = label_text(cell);
         let label = gtk4::Label::builder()
@@ -2030,16 +2069,22 @@ impl Session {
             // Word wrapping keeps a cell at least as wide as its longest
             // word, so short cells are never broken mid-word.
             .wrap_mode(pango::WrapMode::Word)
-            .max_width_chars(CELL_WRAP_CHARS)
             .selectable(true)
             .xalign(layout::align_fraction(alignment))
             .justify(justify)
-            .halign(halign)
+            .halign(gtk4::Align::Fill)
+            .valign(gtk4::Align::Fill)
             .build();
         set_base_attributes(&label, &content.runs);
         self.make_label_clickable(&label, &content);
         self.add_label_entry(&label, content, offset);
-        let frame = gtk4::Box::builder().css_classes(classes.to_vec()).build();
+        // The label fills the whole cell (the cell's padding is the
+        // label's own, see `.md-cell-text`), so a drag that starts anywhere
+        // in the cell selects its text: GTK starts a selection only on the
+        // label itself.
+        let mut classes = classes.to_vec();
+        classes.push("md-cell-text");
+        let frame = gtk4::Box::builder().css_classes(classes).build();
         label.set_hexpand(true);
         frame.append(&label);
         frame.upcast()
@@ -2543,23 +2588,61 @@ impl Session {
         // the closures would make label -> controller -> closure -> label a
         // cycle that keeps every clickable label alive after its window.
         let links = content.links.clone();
-        let click = gtk4::GestureClick::new();
+        // A selectable label claims every press for its own selection
+        // gesture, which cancels a gesture of ours on it. So the click is
+        // watched with a capture-phase legacy controller instead, which sees
+        // the raw button events without claiming them: selecting, dragging
+        // and focus work as GTK does them, and the link opens on release if
+        // the click selected nothing (see `label_click_target`).
+        let click = gtk4::EventControllerLegacy::new();
+        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
         {
             let weak = weak.clone();
             let links = links.clone();
-            click.connect_released(move |gesture, presses, x, y| {
-                if gesture.current_button() != gdk::BUTTON_PRIMARY || !layout::opens_link(presses) {
-                    return;
+            let pressed: RefCell<Option<(String, String)>> = RefCell::new(None);
+            click.connect_event(move |controller, event| {
+                let kind = event.event_type();
+                if !matches!(
+                    kind,
+                    gdk::EventType::ButtonPress | gdk::EventType::ButtonRelease
+                ) {
+                    return glib::Propagation::Proceed;
                 }
-                let Some(session) = weak.upgrade() else {
-                    return;
+                let primary = event
+                    .downcast_ref::<gdk::ButtonEvent>()
+                    .is_some_and(|button| button.button() == gdk::BUTTON_PRIMARY);
+                let Some(label) = controller.widget().and_downcast::<gtk4::Label>() else {
+                    return glib::Propagation::Proceed;
                 };
-                let Some(label) = gesture.widget().and_downcast::<gtk4::Label>() else {
-                    return;
+                let Some((x, y)) = event_label_point(&label, event) else {
+                    return glib::Propagation::Proceed;
                 };
-                if let Some((dest, shown)) = label_link_at(&label, &links, x, y) {
-                    session.click_link_shown(&dest, &shown);
+                if !primary {
+                    return glib::Propagation::Proceed;
                 }
+                if kind == gdk::EventType::ButtonPress {
+                    *pressed.borrow_mut() = label_link_at(&label, &links, x, y);
+                }
+                let start = if kind == gdk::EventType::ButtonRelease {
+                    pressed.borrow_mut().take()
+                } else {
+                    None
+                };
+                let release = kind == gdk::EventType::ButtonRelease;
+                let (weak, links) = (weak.clone(), links.clone());
+                // After the label's own handlers have run: they set the
+                // text cursor and finish (or clear) the selection.
+                glib::idle_add_local_once(move || {
+                    if release {
+                        let target = label_click_target(&label, &links, start, x, y);
+                        if let (Some((dest, shown)), Some(session)) = (target, weak.upgrade()) {
+                            session.click_link_shown(&dest, &shown);
+                        }
+                    }
+                    let over_link = label_link_at(&label, &links, x, y).is_some();
+                    label.set_cursor_from_name(if over_link { Some("pointer") } else { None });
+                });
+                glib::Propagation::Proceed
             });
         }
         label.add_controller(click);
@@ -3799,7 +3882,10 @@ impl DocWindow {
         create_tags(&view.buffer().tag_table());
         let scrolled = gtk4::ScrolledWindow::builder()
             .vexpand(true)
-            .hscrollbar_policy(gtk4::PolicyType::Never)
+            // External, not Never: with Never the window's minimum width is
+            // the widest widget anchored in the view, so a table or code card
+            // fitted to the window would stop it from getting narrower.
+            .hscrollbar_policy(gtk4::PolicyType::External)
             .child(&view)
             .build();
         let cover_spinner = adw::Spinner::builder()
@@ -4340,6 +4426,9 @@ fn open_file_to(window: &Rc<DocWindow>, path: PathBuf, origin: Origin, fragment:
 /// The link in `label` at label position `x, y`, if the pointer is over
 /// one: its raw destination and the text it shows. Used for clicking, the
 /// pointer cursor and the hover tooltip, so all three agree on the hit.
+/// `x, y` are widget coordinates; a label taller or wider than its text
+/// (a table cell stretched by its row) draws the text at an offset
+/// (`Label::layout_offsets`), which is subtracted before the hit test.
 fn label_link_at(
     label: &gtk4::Label,
     links: &[LabelLink],
@@ -4348,6 +4437,8 @@ fn label_link_at(
 ) -> Option<(String, String)> {
     let layout = label.layout();
     let scale = f64::from(pango::SCALE);
+    let (offset_x, offset_y) = label.layout_offsets();
+    let (x, y) = (x - f64::from(offset_x), y - f64::from(offset_y));
     let (hit, index, _trailing) =
         layout.xy_to_index((x * scale).round() as i32, (y * scale).round() as i32);
     if !hit {
@@ -4361,6 +4452,43 @@ fn label_link_at(
             let shown = text.get(link.range.clone()).unwrap_or("").to_string();
             (link.dest.clone(), shown)
         })
+}
+
+/// The link a primary click on the selectable `label` opens, for a press on
+/// the link `pressed` (its destination and text, `None` off a link) and a
+/// release at label position `x, y`: the release must be on the same link
+/// and the click must have selected nothing (a drag over text selects it
+/// instead; run after the label has handled the release, which clears the
+/// selection of a plain click). See [`layout::link_click_completes`].
+fn label_click_target(
+    label: &gtk4::Label,
+    links: &[LabelLink],
+    pressed: Option<(String, String)>,
+    x: f64,
+    y: f64,
+) -> Option<(String, String)> {
+    let released = label_link_at(label, links, x, y);
+    layout::link_click_completes(
+        pressed.as_ref().map(|(dest, _)| dest.as_str()),
+        released.as_ref().map(|(dest, _)| dest.as_str()),
+        label.selection_bounds().is_some(),
+    )
+    .then_some(released)
+    .flatten()
+}
+
+/// The position of the pointer event `event` in `label`'s own coordinates
+/// (the event's are the surface's), `None` for an event with no position or
+/// a label not in a window.
+fn event_label_point(label: &gtk4::Label, event: &gdk::Event) -> Option<(f64, f64)> {
+    let (x, y) = event.position()?;
+    let native = label.native()?;
+    let (offset_x, offset_y) = native.surface_transform();
+    let point = native.compute_point(
+        label,
+        &gtk4::graphene::Point::new((x - offset_x) as f32, (y - offset_y) as f32),
+    )?;
+    Some((f64::from(point.x()), f64::from(point.y())))
 }
 
 /// The device scale of the window `widget` is in: the surface's fractional
@@ -5124,7 +5252,11 @@ mod tests {
 
         // A click inside the first characters finds a link covering them; a
         // point in a gap or with no links finds nothing.
+        // (In a window, so it is allocated: `layout_offsets` needs that.)
         let link_label = gtk4::Label::new(Some("Alice coffee"));
+        let link_window = gtk4::Window::builder().child(&link_label).build();
+        link_window.present();
+        pump(|| link_label.height() > 0, Duration::from_secs(5));
         let (_, height) = link_label.layout().pixel_size();
         let y = f64::from(height) / 2.0;
         let links = vec![LabelLink {
@@ -5141,8 +5273,72 @@ mod tests {
         }];
         assert_eq!(label_link_at(&link_label, &gap, 0.5, y), None);
         assert_eq!(label_link_at(&link_label, &[], 0.5, y), None);
+        link_window.close();
+
+        stretched_label_link_hit();
 
         session_checks();
+    }
+
+    /// Checks that a label much bigger than its text, as a table cell
+    /// stretched by a tall neighbour is (part of [`gtk_helpers`], which owns
+    /// the GTK thread), finds its link where the text is drawn: the hit
+    /// test must account for `Label::layout_offsets`, not assume the text
+    /// starts at the label's top left. The text is centred both ways, as in
+    /// the cells (vertically by default, horizontally by the alignment).
+    fn stretched_label_link_hit() {
+        let label = gtk4::Label::builder()
+            .label("Core Network")
+            .xalign(0.5)
+            .yalign(0.5)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        let window = gtk4::Window::builder()
+            .default_width(400)
+            .default_height(300)
+            .child(&label)
+            .build();
+        window.present();
+        pump(|| label.height() >= 250, Duration::from_secs(5));
+        assert!(label.height() >= 250, "the label was not stretched");
+        let (_, text_height) = label.layout().pixel_size();
+        let (offset_x, offset_y) = label.layout_offsets();
+        assert!(offset_y > 50 && offset_x > 50, "{offset_x}, {offset_y}");
+        let links = vec![LabelLink {
+            range: 0..12,
+            dest: "core-network/INDEX.md".to_string(),
+        }];
+        let expected = Some((
+            "core-network/INDEX.md".to_string(),
+            "Core Network".to_string(),
+        ));
+        // On the drawn text: a hit.
+        let on_text = (
+            f64::from(offset_x) + 2.0,
+            f64::from(offset_y + text_height / 2),
+        );
+        assert_eq!(
+            label_link_at(&label, &links, on_text.0, on_text.1),
+            expected
+        );
+        // Where the text would be if it started at the label's corner (the
+        // old, wrong zone), and below the text: no hit.
+        assert_eq!(
+            label_link_at(&label, &links, 2.0, f64::from(text_height) / 2.0),
+            None
+        );
+        assert_eq!(
+            label_link_at(
+                &label,
+                &links,
+                on_text.0,
+                f64::from(offset_y + text_height + 20)
+            ),
+            None
+        );
+        window.close();
+        window.close();
     }
 
     /// Checks on a real window and document session (part of
@@ -6402,7 +6598,81 @@ mod tests {
         session.click_link("#install---linux");
         assert!(session.pending_anchor.borrow().is_none());
         window.window.close();
+        table_fit_checks(app);
         picture_link_checks(app);
+    }
+
+    /// Tables follow the view width (part of [`gtk_helpers`]): a table with
+    /// a long cell takes more width, and so loses height, as the view gets
+    /// wider, never more than the width where the height stops falling, and
+    /// shrinks with the view; a small table stays at its natural width; a
+    /// table with an unbreakable word is wider than the view and scrolls.
+    /// Each text cell's label fills its whole cell, so a drag starting
+    /// anywhere in the cell selects its text.
+    fn table_fit_checks(app: &adw::Application) {
+        let long = "word ".repeat(120);
+        let markdown = format!(
+            "| a | b |\n|---|---|\n| x | {long} |\n\n\
+             | s |\n|---|\n| small |\n\n\
+             | u |\n|---|\n| {} |\n",
+            "u".repeat(400)
+        );
+        let window = DocWindow::new(app);
+        let session = window.show_document(Path::new("/doc/t.md"), md_viewer::render(&markdown));
+        session.start(RasterSettings::default());
+        settle(&session);
+        let tables: Vec<gtk4::ScrolledWindow> = session
+            .resizable
+            .tables
+            .borrow()
+            .iter()
+            .map(|(scroller, _)| scroller.clone())
+            .collect();
+        assert_eq!(tables.len(), 3);
+        let size_at = |view: i32, at: usize| {
+            session.resizable.update(view);
+            tables[at].size_request()
+        };
+        let (wide, wide_height) = size_at(1400, 0);
+        let (middle, middle_height) = size_at(700, 0);
+        let (narrow, narrow_height) = size_at(400, 0);
+        assert!(wide > middle && middle > narrow, "{wide} {middle} {narrow}");
+        assert!(
+            wide_height < middle_height && middle_height < narrow_height,
+            "{wide_height} {middle_height} {narrow_height}"
+        );
+        assert!(narrow <= layout::available_width(400));
+        assert!(middle <= layout::available_width(700));
+        // The same width again changes nothing, and widening again undoes
+        // the narrowing.
+        assert_eq!(size_at(400, 0), (narrow, narrow_height));
+        assert_eq!(size_at(1400, 0), (wide, wide_height));
+        // A wider view gives no more width than saves height: far wider
+        // than a table needs is the same as the width where it stops.
+        assert_eq!(size_at(6000, 0).1, size_at(5000, 0).1);
+        assert_eq!(size_at(6000, 0).0, size_at(5000, 0).0);
+        // A small table keeps its natural width however wide the view.
+        let small = size_at(1400, 1);
+        assert_eq!(size_at(6000, 1), small);
+        assert!(small.0 < 200, "{small:?}");
+        // An unbreakable word: the scroller is capped at the view, and the
+        // table scrolls inside it.
+        let (unbreakable, _) = size_at(500, 2);
+        assert_eq!(unbreakable, layout::available_width(500));
+
+        // Every text cell's label fills its cell.
+        let labels = descendants(tables[0].upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk4::Label>().ok())
+            .collect::<Vec<_>>();
+        assert!(!labels.is_empty());
+        for label in labels {
+            assert_eq!(label.halign(), gtk4::Align::Fill);
+            assert_eq!(label.valign(), gtk4::Align::Fill);
+            let frame = label.parent().expect("the cell");
+            assert!(frame.has_css_class("md-cell-text"));
+        }
+        window.window.close();
     }
 
     /// Every widget below `widget`, depth first.
@@ -6488,8 +6758,72 @@ mod tests {
         let (width, _) = label.layout().pixel_size();
         motion.emit_by_name::<()>("motion", &[&(f64::from(width) - 0.5), &y]);
         assert_eq!(cursor(), None);
-        controller::<gtk4::GestureClick>(label.upcast_ref())
-            .emit_by_name::<()>("released", &[&1i32, &0.5f64, &y]);
+        // The click is watched by a capture-phase legacy controller (a
+        // selectable label's own gesture claims every press and would
+        // cancel a gesture of ours).
+        let watcher = controller::<gtk4::EventControllerLegacy>(label.upcast_ref());
+        assert_eq!(watcher.propagation_phase(), gtk4::PropagationPhase::Capture);
+        // What a press and release decide (the events themselves are
+        // checked by hand, see BUGS.md): the same link with nothing
+        // selected opens; a selection, another place or a press off the
+        // link does not.
+        let cell_links = vec![LabelLink {
+            range: 0..4,
+            dest: "x.md".to_string(),
+        }];
+        let on_link = Some(("x.md".to_string(), "link".to_string()));
+        let (width, _) = label.layout().pixel_size();
+        let off = f64::from(width) - 0.5;
+        label.select_region(0, 0);
+        assert_eq!(
+            label_click_target(&label, &cell_links, on_link.clone(), 0.5, y),
+            on_link
+        );
+        assert_eq!(
+            label_click_target(&label, &cell_links, on_link.clone(), off, y),
+            None
+        );
+        assert_eq!(label_click_target(&label, &cell_links, None, 0.5, y), None);
+        label.select_region(0, 2);
+        assert_eq!(
+            label_click_target(&label, &cell_links, on_link.clone(), 0.5, y),
+            None
+        );
+        // Pressed on one link and released on another is not a click on
+        // either (the second link covers "and", bytes 5..8).
+        let two_links = vec![
+            LabelLink {
+                range: 0..4,
+                dest: "x.md".to_string(),
+            },
+            LabelLink {
+                range: 5..8,
+                dest: "y.md".to_string(),
+            },
+        ];
+        label.select_region(0, 0);
+        let (offset_x, _) = label.layout_offsets();
+        let second = f64::from(label.layout().index_to_pos(6).x()) / f64::from(pango::SCALE)
+            + f64::from(offset_x)
+            + 1.0;
+        assert_eq!(
+            label_click_target(&label, &two_links, on_link.clone(), second, y)
+                .map(|(dest, _)| dest),
+            None
+        );
+        assert_eq!(
+            label_click_target(
+                &label,
+                &two_links,
+                Some(("y.md".to_string(), "and".to_string())),
+                second,
+                y
+            )
+            .map(|(dest, _)| dest)
+            .as_deref(),
+            Some("y.md")
+        );
+        label.select_region(0, 0);
         while glib::MainContext::default().iteration(false) {}
         assert_eq!(app.windows().len(), windows, "nothing was opened");
 
