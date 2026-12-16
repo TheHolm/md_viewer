@@ -47,9 +47,6 @@ const SEARCH_CURRENT_RGB: (u8, u8, u8) = (255, 145, 0);
 /// background, readable in both themes).
 const SEARCH_TEXT_RGB: (u8, u8, u8) = (0, 0, 0);
 
-/// Roughly how many characters wide a table cell grows before its text wraps.
-const CELL_WRAP_CHARS: i32 = 40;
-
 /// How often rendered graphics are collected from the workers while a
 /// document loads, in milliseconds (about once a frame).
 const POLL_MS: u64 = 16;
@@ -80,9 +77,14 @@ const CSS: &str = r#"
   border-radius: 6px;
 }
 .md-cell {
-  padding: 6px 10px;
   border-right: 1px solid alpha(currentColor, 0.15);
   border-bottom: 1px solid alpha(currentColor, 0.15);
+}
+.md-cell:not(.md-cell-text) {
+  padding: 6px 10px;
+}
+.md-cell-text > label {
+  padding: 6px 10px;
 }
 .md-cell.md-last-column {
   border-right: none;
@@ -591,9 +593,9 @@ fn load_css() {
 /// font and zoom changes.
 #[derive(Default)]
 struct Resizable {
-    /// The horizontal scrollers around tables, sized to the table's natural
-    /// width but never wider than the view.
-    tables: RefCell<Vec<gtk4::ScrolledWindow>>,
+    /// The horizontal scrollers around tables, with the last fit worked out
+    /// for each (see [`layout::table_fit`]).
+    tables: RefCell<Vec<(gtk4::ScrolledWindow, Cell<Option<TableFit>>)>>,
     /// Pictures (diagrams and standalone images) with their natural logical
     /// size (at the current zoom); scaled down (keeping the aspect ratio) when
     /// the view is narrower.
@@ -602,22 +604,53 @@ struct Resizable {
     codes: RefCell<Vec<(gtk4::Box, usize)>>,
 }
 
+/// What a table's size was worked out from, and the result, so the search
+/// for the narrowest width that gives the least height runs again only when
+/// the view or the table's content (its narrowest and widest layouts)
+/// changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TableFit {
+    /// The view width the fit is for.
+    view_width: i32,
+    /// The table's narrowest width, wrapped as far as it goes.
+    minimum: i32,
+    /// The table's width with every cell on one line.
+    natural: i32,
+    /// The scroller's size and the width the table is laid out at.
+    result: ((i32, i32), i32),
+}
+
 impl Resizable {
     /// Re-sizes every registered widget for a view `width` pixels wide;
     /// returns true if any size changed.
     fn update(&self, width: i32) -> bool {
         let mut changed = false;
-        for scroller in self.tables.borrow().iter() {
+        for (scroller, fit) in self.tables.borrow().iter() {
             let Some(grid) = scroller.child() else {
                 continue;
             };
-            let natural = grid.measure(gtk4::Orientation::Horizontal, -1).1;
-            // The grid always gets its natural width inside the scroller;
-            // the scroller is capped at the space available, and a wider
-            // table scrolls horizontally (libadwaita's scrollbars overlay
-            // the content, so no extra height is needed for them).
-            let height = grid.measure(gtk4::Orientation::Vertical, natural).1;
-            let size = layout::table_size(natural, height, width);
+            let (minimum, natural, _, _) = grid.measure(gtk4::Orientation::Horizontal, -1);
+            let cached = fit.get().filter(|fit| {
+                (fit.view_width, fit.minimum, fit.natural) == (width, minimum, natural)
+            });
+            let result = cached.map_or_else(
+                || {
+                    // The table takes the room that cuts its height, and
+                    // no more; a table too wide for the view scrolls.
+                    let result = layout::table_fit(minimum, natural, width, |at| {
+                        grid.measure(gtk4::Orientation::Vertical, at).1
+                    });
+                    fit.set(Some(TableFit {
+                        view_width: width,
+                        minimum,
+                        natural,
+                        result,
+                    }));
+                    result
+                },
+                |fit| fit.result,
+            );
+            let (size, _table_width) = result;
             if scroller.size_request() != size {
                 scroller.set_size_request(size.0, size.1);
                 changed = true;
@@ -1278,7 +1311,7 @@ impl Session {
                 self.view.scroll_to_iter(&mut iter, 0.15, true, 0.0, 0.3);
             }
         }
-        self.resizable.update(self.view.width());
+        self.resizable.update(self.scrolled.width());
         self.request_refresh();
     }
 
@@ -1388,11 +1421,14 @@ impl Session {
             return;
         }
         let weak = self.weak_self.borrow().clone();
-        self.view.add_tick_callback(move |view, _| {
+        self.view.add_tick_callback(move |_, _| {
             let Some(session) = weak.as_ref().and_then(Weak::upgrade) else {
                 return glib::ControlFlow::Break;
             };
-            let resized = session.resizable.update(view.width());
+            // The scroller's width, not the view's: the view cannot be
+            // narrower than the widgets anchored in it, so it would never
+            // show the window getting narrower.
+            let resized = session.resizable.update(session.scrolled.width());
             session.keep_anchor();
             let busy = resized || session.anchor.borrow().is_some();
             let idle = if busy {
@@ -1740,7 +1776,10 @@ impl Session {
                 let widget = self.table_widget(table, offset);
                 let anchor = buffer.create_child_anchor(&mut buffer.end_iter());
                 self.view.add_child_at_anchor(&widget, &anchor);
-                self.resizable.tables.borrow_mut().push(widget);
+                self.resizable
+                    .tables
+                    .borrow_mut()
+                    .push((widget, Cell::new(None)));
             }
             Block::Mermaid(diagram) => self.insert_diagram(diagram),
             Block::Code(code) => self.insert_code(code),
@@ -2018,10 +2057,10 @@ impl Session {
         }) {
             return self.rich_cell_widget(cell, alignment, classes, offset);
         }
-        let (halign, justify) = match alignment {
-            Align::None | Align::Left => (gtk4::Align::Start, gtk4::Justification::Left),
-            Align::Center => (gtk4::Align::Center, gtk4::Justification::Center),
-            Align::Right => (gtk4::Align::End, gtk4::Justification::Right),
+        let justify = match alignment {
+            Align::None | Align::Left => gtk4::Justification::Left,
+            Align::Center => gtk4::Justification::Center,
+            Align::Right => gtk4::Justification::Right,
         };
         let content = label_text(cell);
         let label = gtk4::Label::builder()
@@ -2030,16 +2069,22 @@ impl Session {
             // Word wrapping keeps a cell at least as wide as its longest
             // word, so short cells are never broken mid-word.
             .wrap_mode(pango::WrapMode::Word)
-            .max_width_chars(CELL_WRAP_CHARS)
             .selectable(true)
             .xalign(layout::align_fraction(alignment))
             .justify(justify)
-            .halign(halign)
+            .halign(gtk4::Align::Fill)
+            .valign(gtk4::Align::Fill)
             .build();
         set_base_attributes(&label, &content.runs);
         self.make_label_clickable(&label, &content);
         self.add_label_entry(&label, content, offset);
-        let frame = gtk4::Box::builder().css_classes(classes.to_vec()).build();
+        // The label fills the whole cell (the cell's padding is the
+        // label's own, see `.md-cell-text`), so a drag that starts anywhere
+        // in the cell selects its text: GTK starts a selection only on the
+        // label itself.
+        let mut classes = classes.to_vec();
+        classes.push("md-cell-text");
+        let frame = gtk4::Box::builder().css_classes(classes).build();
         label.set_hexpand(true);
         frame.append(&label);
         frame.upcast()
@@ -3837,7 +3882,10 @@ impl DocWindow {
         create_tags(&view.buffer().tag_table());
         let scrolled = gtk4::ScrolledWindow::builder()
             .vexpand(true)
-            .hscrollbar_policy(gtk4::PolicyType::Never)
+            // External, not Never: with Never the window's minimum width is
+            // the widest widget anchored in the view, so a table or code card
+            // fitted to the window would stop it from getting narrower.
+            .hscrollbar_policy(gtk4::PolicyType::External)
             .child(&view)
             .build();
         let cover_spinner = adw::Spinner::builder()
@@ -5290,6 +5338,7 @@ mod tests {
             None
         );
         window.close();
+        window.close();
     }
 
     /// Checks on a real window and document session (part of
@@ -6549,7 +6598,81 @@ mod tests {
         session.click_link("#install---linux");
         assert!(session.pending_anchor.borrow().is_none());
         window.window.close();
+        table_fit_checks(app);
         picture_link_checks(app);
+    }
+
+    /// Tables follow the view width (part of [`gtk_helpers`]): a table with
+    /// a long cell takes more width, and so loses height, as the view gets
+    /// wider, never more than the width where the height stops falling, and
+    /// shrinks with the view; a small table stays at its natural width; a
+    /// table with an unbreakable word is wider than the view and scrolls.
+    /// Each text cell's label fills its whole cell, so a drag starting
+    /// anywhere in the cell selects its text.
+    fn table_fit_checks(app: &adw::Application) {
+        let long = "word ".repeat(120);
+        let markdown = format!(
+            "| a | b |\n|---|---|\n| x | {long} |\n\n\
+             | s |\n|---|\n| small |\n\n\
+             | u |\n|---|\n| {} |\n",
+            "u".repeat(400)
+        );
+        let window = DocWindow::new(app);
+        let session = window.show_document(Path::new("/doc/t.md"), md_viewer::render(&markdown));
+        session.start(RasterSettings::default());
+        settle(&session);
+        let tables: Vec<gtk4::ScrolledWindow> = session
+            .resizable
+            .tables
+            .borrow()
+            .iter()
+            .map(|(scroller, _)| scroller.clone())
+            .collect();
+        assert_eq!(tables.len(), 3);
+        let size_at = |view: i32, at: usize| {
+            session.resizable.update(view);
+            tables[at].size_request()
+        };
+        let (wide, wide_height) = size_at(1400, 0);
+        let (middle, middle_height) = size_at(700, 0);
+        let (narrow, narrow_height) = size_at(400, 0);
+        assert!(wide > middle && middle > narrow, "{wide} {middle} {narrow}");
+        assert!(
+            wide_height < middle_height && middle_height < narrow_height,
+            "{wide_height} {middle_height} {narrow_height}"
+        );
+        assert!(narrow <= layout::available_width(400));
+        assert!(middle <= layout::available_width(700));
+        // The same width again changes nothing, and widening again undoes
+        // the narrowing.
+        assert_eq!(size_at(400, 0), (narrow, narrow_height));
+        assert_eq!(size_at(1400, 0), (wide, wide_height));
+        // A wider view gives no more width than saves height: far wider
+        // than a table needs is the same as the width where it stops.
+        assert_eq!(size_at(6000, 0).1, size_at(5000, 0).1);
+        assert_eq!(size_at(6000, 0).0, size_at(5000, 0).0);
+        // A small table keeps its natural width however wide the view.
+        let small = size_at(1400, 1);
+        assert_eq!(size_at(6000, 1), small);
+        assert!(small.0 < 200, "{small:?}");
+        // An unbreakable word: the scroller is capped at the view, and the
+        // table scrolls inside it.
+        let (unbreakable, _) = size_at(500, 2);
+        assert_eq!(unbreakable, layout::available_width(500));
+
+        // Every text cell's label fills its cell.
+        let labels = descendants(tables[0].upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk4::Label>().ok())
+            .collect::<Vec<_>>();
+        assert!(!labels.is_empty());
+        for label in labels {
+            assert_eq!(label.halign(), gtk4::Align::Fill);
+            assert_eq!(label.valign(), gtk4::Align::Fill);
+            let frame = label.parent().expect("the cell");
+            assert!(frame.has_css_class("md-cell-text"));
+        }
+        window.window.close();
     }
 
     /// Every widget below `widget`, depth first.

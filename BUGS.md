@@ -15,6 +15,11 @@ Background on the rendering crates is in `NOTES.md`.
 - mathra silently accepts unknown LaTeX commands (they come out invisible,
   with no error), so a misspelled command is neither reported nor shown as
   the fallback source.
+- Table cells containing math or images are not one label filling the cell,
+  so a drag that starts in their padding or empty space selects nothing
+  (text cells select from anywhere).
+- A text selection cannot run from one table cell into the next: each cell
+  is its own widget.
 - Table cells containing math or images do not wrap (they are a row of labels
   and pictures, not one wrapping label).
 - A right click on a table cell (a selectable `GtkLabel`) pops up GTK's own
