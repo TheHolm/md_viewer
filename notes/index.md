@@ -64,7 +64,8 @@ belongs to, and create a new file when none does.
 - [settings-and-display.md](settings-and-display.md) - monitor scales,
   physical-size factor, light/dark switching
 - [ci-and-packaging.md](ci-and-packaging.md) - FreeBSD package checksums,
-  cargo auditable with cargo deb, cross-build flags
+  cargo auditable with cargo deb, cross-build flags, `cargo deny` failing
+  a tag on advisories published after the merge
 - [testing-and-tooling.md](testing-and-tooling.md) - headless GUI runs
   (Xvfb, xdotool, screenshots), GUI tests and settings, fuzzing, checking
   graphics visually
