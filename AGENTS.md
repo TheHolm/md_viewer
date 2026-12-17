@@ -2,12 +2,32 @@
 
 Rules for coding agents working on this repository. The project's facts
 (overview, stack, layout, rendering model, versioning, commands) and
-hard-won knowledge are in `NOTES.md`; known bugs and gaps are in `BUGS.md`.
-Read both before starting work, and keep them current: record new
-persistent facts and lessons in `NOTES.md`, new or fixed bugs in
-`BUGS.md`, and planned features in the TODO list in `README.md` (features
-are not bugs: keep them out of `BUGS.md`). Session-specific or transient
-details belong in none of them.
+hard-won knowledge are in the `notes/` folder, one file per topic, listed
+with a one-line description each in `notes/index.md`; known bugs and gaps
+are in `BUGS.md`. Before starting work read `BUGS.md` and `notes/index.md`,
+then the note files that concern your task, and keep them current: record
+new persistent facts and lessons in the note file whose topic they belong
+to, new or fixed bugs in `BUGS.md`, and planned features in the TODO list
+in `README.md` (features are not bugs: keep them out of `BUGS.md`).
+Session-specific or transient details belong in none of them.
+
+### Maintaining `notes/`
+
+The list of topics is not fixed; agents manage it as the knowledge changes:
+
+- Add a file when a fact fits no existing topic, split one that has grown
+  past a few hundred lines or mixes topics, merge or remove files that have
+  become too small or obsolete, and rename a file whose topic has shifted.
+- Keep one topic per file, with a `#` title and a sentence saying what it
+  covers, and plain relative links or backticked file names for references
+  between notes.
+- Every change to the set of files, or to what a file covers, updates
+  `notes/index.md` in the same change: one line per file (`- [name.md](name.md)
+  - what it holds`), grouped under headings, no file unlisted and no entry
+  for a missing file. Fix every reference to a file you moved or removed
+  (other notes, `BUGS.md`, source comments).
+- Never leave a fact in two places; keep the one in the best-fitting file
+  and link to it from elsewhere.
 
 ## Repository visibility
 
@@ -47,7 +67,7 @@ asks to commit" rule below, which exists partly for this reason.
 - Only changes that leave the built binaries untouched (documentation and
   tests) may be committed directly to `master`; anything that affects the
   code or the built program is done on a branch, never on `master`
-- Change the version only as described under "Versioning" in `NOTES.md`
+- Change the version only as described in `notes/versioning.md`
   (`VERSION` first, then the copy in `Cargo.toml`)
 - Add a `## vX.Y.Z` entry to `RELEASE_NOTES.md` for each release (the release
   pipeline fails a tag with no matching entry rather than publish an empty one)
@@ -61,5 +81,5 @@ asks to commit" rule below, which exists partly for this reason.
 - Pushing to the upstream remote (`origin`), including tags, is done by the
   user; prepare commits, merges and tags locally but never push
 - Before finishing a change, run `cargo fmt --check` and `cargo test`, with
-  a display (see "Gotchas and techniques" in `NOTES.md` for a headless one)
+  a display (see `notes/testing-and-tooling.md` for a headless one)
   so the GUI tests run instead of being skipped

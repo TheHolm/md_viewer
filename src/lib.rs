@@ -962,8 +962,8 @@ pub fn window_title(path: &Path) -> String {
 /// Never fails: anything the renderer does not specifically understand (raw
 /// HTML, for instance) is shown as plain text rather than dropped. Blocks are
 /// separated by a blank line, list items by a single newline, and adjacent
-/// text with identical styles is merged into one span. See the "Rendering
-/// model" section of `NOTES.md` for the full set of rules. A UTF-8
+/// text with identical styles is merged into one span. See
+/// `notes/rendering-model.md` for the full set of rules. A UTF-8
 /// byte-order mark at the start is skipped (Markdown would otherwise see the
 /// first line as starting with an invisible character, not a heading, list
 /// or fence).

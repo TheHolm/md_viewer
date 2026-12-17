@@ -3,7 +3,7 @@
 #
 #   cargo +nightly fuzz run render -- -max_total_time=300
 #
-# See "Fuzzing" in NOTES.md.
+# See "Fuzzing" in notes/testing-and-tooling.md.
 [package]
 name = "md_viewer-fuzz"
 version = "0.0.0"

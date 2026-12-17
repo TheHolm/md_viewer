@@ -4,7 +4,7 @@ Known bugs and limitations of `md_viewer`: things that are wrong or behave
 badly. Add an entry when you find a problem you are not fixing right away;
 remove it when it is fixed (and mention the fix in `RELEASE_NOTES.md`).
 Planned features are not bugs: they go in the TODO list in `README.md`.
-Background on the rendering crates is in `NOTES.md`.
+Background on the rendering crates is in `notes/` (see `notes/index.md`).
 
 ## Bugs
 
@@ -198,7 +198,7 @@ Background on the rendering crates is in `NOTES.md`.
 - Zooming (Ctrl+wheel, Ctrl+plus/minus/0, pinch) and the code cards' copy
   button need input events, so the GUI tests do not reach them; the
   library logic behind them is tested, and the GUI is checked by hand (or
-  with `xdotool` on Xvfb, see `NOTES.md`).
+  with `xdotool` on Xvfb, see `notes/testing-and-tooling.md`).
 - The find bar (Ctrl+F, `/`, highlighting, marks and the mode popover)
   needs input events too, so the GUI tests only confirm the viewer starts
   and exits cleanly with it installed; the matching logic is fully tested
@@ -208,7 +208,7 @@ Background on the rendering crates is in `NOTES.md`.
   cross-file/anchor scrolling) needs input events and a running desktop
   session, so the GUI tests do not reach it; the resolution and range logic
   is fully tested, and the interaction is checked by hand (or with `xdotool`
-  on Xvfb, see `NOTES.md`). That only a single click opens a link (not the
+  on Xvfb, see `notes/testing-and-tooling.md`). That only a single click opens a link (not the
   second click of a double click) is tested through `layout::opens_link`,
   not with real clicks. The GUI unit tests do open a real document
   session and check that every heading is registered at its own buffer
