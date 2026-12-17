@@ -85,7 +85,8 @@ asks to commit" rule below, which exists partly for this reason.
   subsection, then a `### Details` subsection; only the part above
   `### Details` is published as the release body
 - Tag each release with an annotated tag (`git tag -a vX.Y.Z`) whose message
-  is `vX.Y.Z — <summary>`, the same text as the `RELEASE_NOTES.md` heading
+  is a single line, `vX.Y.Z — <summary>`, the summary being just a few words
+  (the same text as the `RELEASE_NOTES.md` heading)
 - When starting work on each new branch, ask the user whether to bump the
   version number (and if so, to what value) before writing any code
 - Version numbers follow `X.Y.Z`: `X` (major) is bumped only when the user
