@@ -11,6 +11,7 @@ pub mod graphics;
 pub mod hidden;
 pub mod layout;
 pub mod links;
+pub mod menu;
 pub mod progressive;
 pub mod search;
 pub mod settings;

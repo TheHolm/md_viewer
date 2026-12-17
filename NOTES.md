@@ -336,6 +336,11 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   zero-width regex matches are skipped), `char_ranges` (byte to
   character-offset ranges for the text buffer) and the match navigation
   helpers (`next_index`, `first_at_or_after`).
+- `src/menu.rs` (`md_viewer::menu`) - the right-click menu's content, pure
+  and tested: `Surface` (text, cell, code card, picture), `Context` (what
+  is under the pointer: a link, an image, a selection), `Item`, `items`
+  (the menu's items, in order) and `enabled`. `main.rs` builds the popover from
+  it (`Session::show_context_menu`).
 - `src/hidden.rs` (`md_viewer::hidden`) - characters that are invisible or
   reorder text (C0/C1 controls and DEL, bidirectional controls, zero-width
   and other invisible characters, `hidden_kind`), pure and tested:
@@ -434,6 +439,8 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   - `document_io.rs` - reading a document from disk, including failure paths,
     the window title, and the opening decisions (`Origin`, `open_target`,
     `chooser_folder`)
+  - `menu.rs` - the right-click menu's items per surface and when they are
+    enabled
   - `version.rs` - that `VERSION` is one `X.Y.Z` line, that `version()`
     reports it, and that the copy in `Cargo.toml` matches it
 - `showcase.md` - the demo for humans (`cargo run -- showcase.md`): a
@@ -630,7 +637,8 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   `None`). Almost all of `main.rs`'s remainder
   is interactive GUI wiring that needs input events or a live window - the
   file chooser and error dialogs, primary-button clicks, hover tooltips,
-  monitor changes, and handing links to other applications - so it is
+  monitor changes, the right-click controller's event closure and
+  `event_widget_point`, and handing links to other applications - so it is
   checked by hand (or with `xdotool` on Xvfb, see below); the rest are
   defensive arms, such as a `ScaledTexture` with neither texture, message
   nor spinner, which no constructor or setter leaves it in. Controller
@@ -758,6 +766,43 @@ Things learned the hard way; add to this list when you learn another.
   positions are surface coordinates (`event_label_point`). The label sets
   the "text" cursor on press, so the pointer cursor is set again afterwards.
   A double click opens the link on its first click (then selects a word).
+- Right click (`Session::install_context_menu`): GTK's own popups on a
+  selectable label or the text view open from their press gestures, and a
+  gesture on the widget cannot beat them (see the label note above), so a
+  capture-phase `EventControllerLegacy` on the document's `ScrolledWindow`
+  takes the secondary-button press and release and returns `Stop`: nothing
+  below ever sees them. (`xdotool click 3` on Xvfb checks it.) The widget
+  under the pointer is `scrolled.pick(..)`, classified by
+  `Session::menu_target` walking up its parents to the first
+  `md-image`/`md-diagram` card (picture), `md-code` card, `md-cell` cell, or
+  the text view; other things (scrollbars) are passed on untouched. Select
+  All and Copy act on the *cell* or card, never beyond it. A plain cell, and
+  a code card, is one label: `select_region(0, -1)`. GTK allows only one
+  selected label at a time (a selected label owns the primary selection and
+  taking it deselects the previous owner, silently, in
+  `gtk_label_content_detach`), so a cell that is a row of several labels
+  and pictures (`md-cell-rich`) cannot be selected that way: Select All
+  *marks* it (`md-cell-selected`, `Session::select_cell`), until any
+  primary press in the document (`install_context_menu`'s `GestureClick`) or
+  another Select All, and Copy then takes the text of all its labels. Copy
+  Code presses the card's own copy button, so it copies exactly what that
+  does. Copy Link copies the destination as written (never resolved or
+  fetched). Labels' and linked pictures' links are kept per widget in
+  `Session::widget_links` because the menu has to find the link under the
+  pointer. The menu key, Shift+F10 and a touch long press are not handled
+  (see `BUGS.md`).
+- Right-click gotchas: (1) a `PopoverMenu` built from a model with
+  *sections* was cut short in GTK 4.18 (the last item half hidden, or whole
+  sections missing), so the menu is one flat list of items; (2) never
+  release the primary selection and take it again at once (`place_cursor`
+  on a text view that has a selection, then selecting a label): the X
+  server's late "lost selection" notice deselects the new one, so the new
+  selection is made first and the text view's collapsed after
+  (`collapse_text_selection`); (3) `TextView::iter_at_location` rounds to
+  the nearest character boundary, so an inline picture under the pointer can
+  be the character *before* the iterator (`inline_picture_at` checks both);
+  (4) a screenshot (`import`) taken while a popover is open can come out
+  late or empty on Xvfb: retry it.
 - Link safety (`links::link_action`, `local_file_risk`, `mail_risk`,
   `web_risk`, `link_tooltip`): `http`/`https` go to the browser (a remote
   `.md` too: the viewer never fetches), `mailto:` to the mail client, local

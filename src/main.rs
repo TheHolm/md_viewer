@@ -13,6 +13,7 @@ use gtk4::glib::translate::IntoGlib;
 use gtk4::{gdk, gio, glib, pango};
 use md_viewer::graphics::{self, Image, RasterSettings, Rendered};
 use md_viewer::links::{self, Anchors, FileFacts, LinkAction, LinkRanges, Resolved};
+use md_viewer::menu::{self, Item};
 use md_viewer::progressive::{self, Job, Phase, Pool, Progress};
 use md_viewer::search::{self, Matcher, SearchMode, Unit};
 use md_viewer::settings::{self, ColorScheme, Settings};
@@ -97,6 +98,9 @@ const CSS: &str = r#"
 }
 .md-cell.md-stripe {
   background-color: alpha(currentColor, 0.03);
+}
+.md-cell.md-cell-selected {
+  background-color: alpha(@accent_bg_color, 0.35);
 }
 .md-diagram {
   background-color: #ffffff;
@@ -1009,6 +1013,12 @@ struct Session {
     /// A weak handle to this session, set once it is wrapped in `Rc`, so
     /// callbacks attached to child widgets (table-cell labels) can reach it.
     weak_self: RefCell<Option<Weak<Session>>>,
+    /// The links of every widget that has some of its own (a table-cell
+    /// label, a linked picture's card), for the right-click menu.
+    widget_links: RefCell<Vec<WidgetLinks>>,
+    /// The table cell marked as selected by the right-click menu's Select
+    /// All, for a cell that is several widgets (`Session::select_cell`).
+    selected_cell: RefCell<Option<glib::WeakRef<gtk4::Widget>>>,
     /// What link tooltips found out about local files, by path (see
     /// [`Session::link_tooltip`]).
     file_checks: RefCell<std::collections::HashMap<PathBuf, FileCheck>>,
@@ -2164,7 +2174,9 @@ impl Session {
                 }
             }
         }
-        let frame = gtk4::Box::builder().css_classes(classes.to_vec()).build();
+        let mut classes = classes.to_vec();
+        classes.push(RICH_CELL_CLASS);
+        let frame = gtk4::Box::builder().css_classes(classes).build();
         frame.append(&row);
         frame.upcast()
     }
@@ -2588,6 +2600,7 @@ impl Session {
         // the closures would make label -> controller -> closure -> label a
         // cycle that keeps every clickable label alive after its window.
         let links = content.links.clone();
+        self.register_links(label.upcast_ref(), links.clone(), None);
         // A selectable label claims every press for its own selection
         // gesture, which cancels a gesture of ours on it. So the click is
         // watched with a capture-phase legacy controller instead, which sees
@@ -2686,6 +2699,11 @@ impl Session {
             .expect("session weak handle set after construction");
         let dest = dest.to_string();
         let alt = alt.to_string();
+        let link = LabelLink {
+            range: 0..0,
+            dest: dest.clone(),
+        };
+        self.register_links(card.upcast_ref(), vec![link], Some(alt.clone()));
         let click = gtk4::GestureClick::new();
         {
             let weak = weak.clone();
@@ -2710,6 +2728,422 @@ impl Session {
             tooltip.set_text(Some(&tooltip_text));
             true
         });
+    }
+
+    /// Remembers `links` (and, for a picture's card, its `alt` text) as the
+    /// links of `widget`, for [`Session::menu_target`].
+    fn register_links(&self, widget: &gtk4::Widget, links: Vec<LabelLink>, alt: Option<String>) {
+        let mut registry = self.widget_links.borrow_mut();
+        registry.retain(|entry| entry.widget.upgrade().is_some());
+        registry.push(WidgetLinks {
+            widget: widget.downgrade(),
+            links,
+            alt,
+        });
+    }
+
+    /// The links registered for `widget` and its alt text, if any.
+    fn links_of(&self, widget: &gtk4::Widget) -> Option<(Vec<LabelLink>, Option<String>)> {
+        self.widget_links
+            .borrow()
+            .iter()
+            .find(|entry| entry.widget.upgrade().as_ref() == Some(widget))
+            .map(|entry| (entry.links.clone(), entry.alt.clone()))
+    }
+
+    /// Takes over the right mouse button in the document: a capture-phase
+    /// controller on the scroller sees the press and release before any
+    /// widget below and, when the pointer is over something with a menu
+    /// ([`Session::show_context_menu`]), stops both, so GTK's own popups on
+    /// the text view and on selectable labels never open. A gesture on those
+    /// widgets could not do this: they claim the press themselves.
+    fn install_context_menu(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let swallow = Cell::new(false);
+        let controller = gtk4::EventControllerLegacy::new();
+        controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        controller.connect_event(move |_, event| {
+            let kind = event.event_type();
+            if !matches!(
+                kind,
+                gdk::EventType::ButtonPress | gdk::EventType::ButtonRelease
+            ) {
+                return glib::Propagation::Proceed;
+            }
+            let secondary = event
+                .downcast_ref::<gdk::ButtonEvent>()
+                .is_some_and(|button| button.button() == gdk::BUTTON_SECONDARY);
+            if !secondary {
+                return glib::Propagation::Proceed;
+            }
+            if kind == gdk::EventType::ButtonRelease {
+                return if swallow.replace(false) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                };
+            }
+            let Some(session) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some((x, y)) = event_widget_point(session.scrolled.upcast_ref(), event) else {
+                return glib::Propagation::Proceed;
+            };
+            swallow.set(session.show_context_menu(x, y));
+            if swallow.get() {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        self.scrolled.add_controller(controller);
+        // Any new press in the document starts a new selection of its own,
+        // which ends a cell the menu's Select All has marked.
+        let weak = Rc::downgrade(self);
+        let press = gtk4::GestureClick::new();
+        press.set_button(gdk::BUTTON_PRIMARY);
+        press.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        press.connect_pressed(move |_, _, _, _| {
+            if let Some(session) = weak.upgrade() {
+                session.mark_cell(None);
+            }
+        });
+        self.scrolled.add_controller(press);
+    }
+
+    /// Shows the right-click menu for what is at `x, y` (the scroller's
+    /// coordinates); false, and nothing shown, over a scrollbar or anything
+    /// else with no menu.
+    fn show_context_menu(self: &Rc<Self>, x: f64, y: f64) -> bool {
+        let Some(picked) = self.scrolled.pick(x, y, gtk4::PickFlags::DEFAULT) else {
+            return false;
+        };
+        let Some(target) = self.menu_target(&picked, x, y) else {
+            return false;
+        };
+        self.popup_menu(target, x, y);
+        true
+    }
+
+    /// Works out what a right click at `x, y` (the scroller's coordinates)
+    /// is on, given the `picked` widget under the pointer: walking up from
+    /// it, the first picture or diagram card, code card or table cell wins,
+    /// and reaching the text view means the document's text. `None` over a
+    /// scrollbar or outside the view.
+    fn menu_target(&self, picked: &gtk4::Widget, x: f64, y: f64) -> Option<MenuTarget> {
+        let view: &gtk4::Widget = self.view.upcast_ref();
+        let mut label: Option<gtk4::Label> = None;
+        let mut current = Some(picked.clone());
+        while let Some(widget) = current {
+            if widget.is::<gtk4::Scrollbar>() {
+                return None;
+            }
+            if widget.has_css_class("md-image") || widget.has_css_class("md-diagram") {
+                return Some(self.picture_target(&widget));
+            }
+            if widget.has_css_class("md-code") {
+                return code_target(&widget);
+            }
+            if widget.has_css_class("md-cell") {
+                return Some(self.cell_target(&widget, label.as_ref(), x, y));
+            }
+            if label.is_none() {
+                label = widget.downcast_ref::<gtk4::Label>().cloned();
+            }
+            if &widget == view {
+                return Some(self.text_target(x, y));
+            }
+            if &widget == self.scrolled.upcast_ref::<gtk4::Widget>() {
+                return None;
+            }
+            current = widget.parent();
+        }
+        None
+    }
+
+    /// The target for a standalone picture or diagram `card`.
+    fn picture_target(&self, card: &gtk4::Widget) -> MenuTarget {
+        let texture = card
+            .first_child()
+            .and_downcast::<gtk4::Picture>()
+            .and_then(|picture| picture.paintable())
+            .and_downcast::<ScaledTexture>()
+            .and_then(|paintable| paintable.pixels());
+        let link = self.links_of(card).and_then(|(links, alt)| {
+            let link = links.first()?;
+            Some((link.dest.clone(), alt.unwrap_or_default()))
+        });
+        MenuTarget {
+            context: menu::Context {
+                surface: menu::Surface::Picture,
+                link: link.is_some(),
+                image: Some(texture.is_some()),
+                selection: false,
+            },
+            kind: MenuKind::Picture { texture },
+            link,
+        }
+    }
+
+    /// The target for a table `cell` (its frame): every label in it, and the
+    /// link under the pointer when it is over the `label` that has links.
+    fn cell_target(
+        &self,
+        cell: &gtk4::Widget,
+        label: Option<&gtk4::Label>,
+        x: f64,
+        y: f64,
+    ) -> MenuTarget {
+        let labels = labels_below(cell);
+        let link = label.and_then(|label| {
+            let (links, _) = self.links_of(label.upcast_ref())?;
+            let point = self
+                .scrolled
+                .compute_point(label, &gtk4::graphene::Point::new(x as f32, y as f32))?;
+            label_link_at(label, &links, f64::from(point.x()), f64::from(point.y()))
+        });
+        MenuTarget {
+            context: menu::Context {
+                surface: menu::Surface::Cell,
+                link: link.is_some(),
+                image: None,
+                selection: self.cell_marked(cell)
+                    || labels
+                        .iter()
+                        .any(|label| label.selection_bounds().is_some()),
+            },
+            kind: MenuKind::Cell {
+                cell: cell.clone(),
+                labels,
+            },
+            link,
+        }
+    }
+
+    /// The target for the document's text at `x, y` (the scroller's
+    /// coordinates): a link under the pointer, or an inline picture.
+    fn text_target(&self, x: f64, y: f64) -> MenuTarget {
+        let point = self
+            .scrolled
+            .compute_point(&self.view, &gtk4::graphene::Point::new(x as f32, y as f32))
+            .map_or((x, y), |point| (f64::from(point.x()), f64::from(point.y())));
+        let link = self.link_at(point.0, point.1);
+        let texture = self.inline_picture_at(point.0, point.1);
+        MenuTarget {
+            context: menu::Context {
+                surface: menu::Surface::Text,
+                link: link.is_some(),
+                image: texture.as_ref().map(|texture| texture.is_some()),
+                selection: self.view.buffer().has_selection(),
+            },
+            kind: MenuKind::Text {
+                texture: texture.flatten(),
+            },
+            link,
+        }
+    }
+
+    /// The inline picture under the view position `x, y`: `Some(texture)`
+    /// (`None` inside while it shows a spinner or message) when the pointer
+    /// is over one, `None` when it is not.
+    fn inline_picture_at(&self, x: f64, y: f64) -> Option<Option<gdk::Texture>> {
+        let (bx, by) = self.view.window_to_buffer_coords(
+            gtk4::TextWindowType::Widget,
+            x.round() as i32,
+            y.round() as i32,
+        );
+        let iter = self.view.iter_at_location(bx, by)?;
+        // GTK rounds to the nearest character boundary, so the picture
+        // under the pointer may be the character before the iterator.
+        let mut before = iter.clone();
+        before.backward_char();
+        [before, iter].into_iter().find_map(|iter| {
+            let paintable = iter.paintable()?.downcast::<ScaledTexture>().ok()?;
+            let area = self.view.iter_location(&iter);
+            let inside = bx >= area.x()
+                && bx < area.x() + area.width()
+                && by >= area.y()
+                && by < area.y() + area.height();
+            inside.then(|| paintable.pixels())
+        })
+    }
+
+    /// Opens the menu for `target` pointing at `x, y` (the scroller's
+    /// coordinates) and returns it. Its popover is parented to the scroller
+    /// and removed again once it closes.
+    fn popup_menu(self: &Rc<Self>, target: MenuTarget, x: f64, y: f64) -> gtk4::PopoverMenu {
+        let (model, actions) = self.context_menu(&Rc::new(target));
+        let popover = gtk4::PopoverMenu::from_model(Some(&model));
+        popover.insert_action_group(MENU_ACTIONS, Some(&actions));
+        popover.set_has_arrow(false);
+        popover.set_halign(gtk4::Align::Start);
+        popover.set_parent(&self.scrolled);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.connect_closed(|popover| {
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
+        popover.popup();
+        popover
+    }
+
+    /// The menu model for `target` and the actions behind it, in the group
+    /// [`MENU_ACTIONS`]: one action per item, enabled as
+    /// [`menu::enabled`] says. The items are one flat list: GTK 4.18 cut
+    /// the last item of a popover menu that had sections and separators.
+    fn context_menu(
+        self: &Rc<Self>,
+        target: &Rc<MenuTarget>,
+    ) -> (gio::Menu, gio::SimpleActionGroup) {
+        let model = gio::Menu::new();
+        let actions = gio::SimpleActionGroup::new();
+        for item in menu::items(&target.context) {
+            model.append(
+                Some(item.label()),
+                Some(&format!("{MENU_ACTIONS}.{}", item.action())),
+            );
+            let action = gio::SimpleAction::new(item.action(), None);
+            action.set_enabled(menu::enabled(item, &target.context));
+            let weak = Rc::downgrade(self);
+            let target = target.clone();
+            action.connect_activate(move |_, _| {
+                if let Some(session) = weak.upgrade() {
+                    session.run_menu_item(item, &target);
+                }
+            });
+            actions.add_action(&action);
+        }
+        (model, actions)
+    }
+
+    /// Does what the menu item `item` says for `target`.
+    fn run_menu_item(&self, item: Item, target: &MenuTarget) {
+        let clipboard = self.view.clipboard();
+        match item {
+            Item::Copy => match &target.kind {
+                MenuKind::Text { .. } => self.view.emit_copy_clipboard(),
+                MenuKind::Cell { cell, labels } => {
+                    let text: String = if self.cell_marked(cell) {
+                        labels
+                            .iter()
+                            .map(|label| label.text().to_string())
+                            .collect()
+                    } else {
+                        labels.iter().filter_map(selected_text).collect()
+                    };
+                    if !text.is_empty() {
+                        clipboard.set_text(&text);
+                    }
+                }
+                MenuKind::Code { label, .. } => {
+                    if let Some(text) = selected_text(label) {
+                        clipboard.set_text(&text);
+                    }
+                }
+                MenuKind::Picture { .. } => {}
+            },
+            Item::SelectAll => match &target.kind {
+                MenuKind::Text { .. } => {
+                    self.mark_cell(None);
+                    self.view.emit_select_all(true);
+                }
+                MenuKind::Cell { cell, labels } => match labels.as_slice() {
+                    [label] if !cell.has_css_class(RICH_CELL_CLASS) => self.select_label(label),
+                    _ => self.select_cell(cell),
+                },
+                MenuKind::Code { label, .. } => self.select_label(label),
+                MenuKind::Picture { .. } => {}
+            },
+            Item::CopyCode => {
+                if let MenuKind::Code { card, .. } = &target.kind {
+                    if let Some(button) = widgets_below(card)
+                        .into_iter()
+                        .find_map(|widget| widget.downcast::<gtk4::Button>().ok())
+                    {
+                        button.emit_clicked();
+                    }
+                }
+            }
+            Item::CopyImage => match &target.kind {
+                MenuKind::Text { texture } | MenuKind::Picture { texture } => {
+                    if let Some(texture) = texture {
+                        clipboard.set_texture(texture);
+                    }
+                }
+                MenuKind::Cell { .. } | MenuKind::Code { .. } => {}
+            },
+            Item::OpenLink => {
+                if let Some((dest, shown)) = &target.link {
+                    self.click_link_shown(dest, shown);
+                }
+            }
+            Item::CopyLink => {
+                if let Some((dest, _)) = &target.link {
+                    clipboard.set_text(dest);
+                }
+            }
+        }
+    }
+
+    /// Selects all of one code block's text, or of a plain table cell's: its
+    /// single label. GTK keeps one selection per display (a selected label
+    /// owns the primary selection, and taking it deselects the previous
+    /// owner), so selecting this label is also what deselects every other
+    /// label; the text view's selection is dropped too, and a cell mark.
+    fn select_label(&self, label: &gtk4::Label) {
+        self.mark_cell(None);
+        label.select_region(0, -1);
+        self.collapse_text_selection();
+    }
+
+    /// Drops the text view's selection, if any. After a label has been
+    /// selected, not before: releasing the primary selection and taking it
+    /// again at once races with the X server, which then tells GTK the
+    /// label has lost it and deselects it.
+    fn collapse_text_selection(&self) {
+        let buffer = self.view.buffer();
+        if buffer.has_selection() {
+            buffer.place_cursor(&buffer.iter_at_mark(&buffer.get_insert()));
+        }
+    }
+
+    /// Selects all of a table `cell` that is a row of several labels and
+    /// pictures. GTK cannot select several labels at once (see
+    /// [`Session::select_label`]), so the cell is marked instead: it is
+    /// drawn selected (`md-cell-selected`) until the next press in the
+    /// document or another Select All, and Copy takes all its text.
+    fn select_cell(&self, cell: &gtk4::Widget) {
+        self.collapse_text_selection();
+        for label in labels_below(self.view.upcast_ref()) {
+            if label.selection_bounds().is_some() {
+                label.select_region(0, 0);
+            }
+        }
+        self.mark_cell(Some(cell));
+    }
+
+    /// Marks `cell` as selected (see [`Session::select_cell`]) and unmarks
+    /// the cell marked before; `None` just unmarks.
+    fn mark_cell(&self, cell: Option<&gtk4::Widget>) {
+        let old = self
+            .selected_cell
+            .replace(cell.map(|cell| cell.downgrade()));
+        if let Some(old) = old.and_then(|old| old.upgrade()) {
+            old.remove_css_class(CELL_SELECTED_CLASS);
+        }
+        if let Some(cell) = cell {
+            cell.add_css_class(CELL_SELECTED_CLASS);
+        }
+    }
+
+    /// Whether `cell` is the cell marked selected.
+    fn cell_marked(&self, cell: &gtk4::Widget) -> bool {
+        self.selected_cell
+            .borrow()
+            .as_ref()
+            .and_then(|marked| marked.upgrade())
+            .as_ref()
+            == Some(cell)
     }
 
     /// Runs a search for `query` in `mode`, replacing the current one, and
@@ -4012,6 +4446,8 @@ impl DocWindow {
             pending_scroll: RefCell::new(None),
             open_link,
             weak_self: RefCell::new(None),
+            widget_links: RefCell::new(Vec::new()),
+            selected_cell: RefCell::new(None),
             file_checks: RefCell::new(std::collections::HashMap::new()),
             stalled: Cell::new(None),
             waiting_bytes: RefCell::new(std::collections::HashMap::new()),
@@ -4078,6 +4514,7 @@ impl DocWindow {
                     }
                 });
         }
+        session.install_context_menu();
         session.release_anchor_on_input();
         {
             let weak = Rc::downgrade(&session);
@@ -4477,15 +4914,131 @@ fn label_click_target(
     .flatten()
 }
 
+/// The action group of the right-click menu's actions, as the menu model
+/// names them (`ctx.copy`, ...).
+const MENU_ACTIONS: &str = "ctx";
+
+/// The CSS class of a table cell holding formulas or images: a row of labels
+/// and pictures rather than one label.
+const RICH_CELL_CLASS: &str = "md-cell-rich";
+
+/// The CSS class of a table cell the menu's Select All has selected, for a
+/// cell of several widgets (see `Session::select_cell`).
+const CELL_SELECTED_CLASS: &str = "md-cell-selected";
+
+/// The links of one widget, registered in `Session::widget_links`.
+struct WidgetLinks {
+    /// The widget: a table-cell label, or a linked picture's card.
+    widget: glib::WeakRef<gtk4::Widget>,
+    /// Its links (a card has one, covering all of it).
+    links: Vec<LabelLink>,
+    /// A picture's alt text, the text its link shows.
+    alt: Option<String>,
+}
+
+/// What a right click is on, with everything the menu's actions need.
+struct MenuTarget {
+    /// What the menu is built from.
+    context: menu::Context,
+    /// What the actions work on.
+    kind: MenuKind,
+    /// The link under the pointer: its destination and the text it shows.
+    link: Option<(String, String)>,
+}
+
+/// The thing a menu works on.
+enum MenuKind {
+    /// The document's text, with the inline picture under the pointer.
+    Text { texture: Option<gdk::Texture> },
+    /// A table cell (its frame) and every label in it (one for a text cell).
+    Cell {
+        cell: gtk4::Widget,
+        labels: Vec<gtk4::Label>,
+    },
+    /// A code card and its code label.
+    Code {
+        card: gtk4::Widget,
+        label: gtk4::Label,
+    },
+    /// A standalone picture or diagram with its pixels (`None` while it
+    /// shows a spinner or message).
+    Picture { texture: Option<gdk::Texture> },
+}
+
+/// The target for a code `card`, `None` if it has no code label.
+fn code_target(card: &gtk4::Widget) -> Option<MenuTarget> {
+    let label = labels_below(card)
+        .into_iter()
+        .find(|label| label.has_css_class(CODE_TEXT_CLASS))?;
+    Some(MenuTarget {
+        context: menu::Context {
+            surface: menu::Surface::Code,
+            link: false,
+            image: None,
+            selection: label.selection_bounds().is_some(),
+        },
+        kind: MenuKind::Code {
+            card: card.clone(),
+            label,
+        },
+        link: None,
+    })
+}
+
+/// Every widget below `widget`, depth first.
+fn widgets_below(widget: &gtk4::Widget) -> Vec<gtk4::Widget> {
+    let mut found = Vec::new();
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        found.push(current.clone());
+        found.extend(widgets_below(&current));
+        child = current.next_sibling();
+    }
+    found
+}
+
+/// The labels in `widget` and below it, or `widget` itself if it is one,
+/// in order.
+fn labels_below(widget: &gtk4::Widget) -> Vec<gtk4::Label> {
+    let mut labels = Vec::new();
+    labels.extend(widget.downcast_ref::<gtk4::Label>().cloned());
+    labels.extend(
+        widgets_below(widget)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk4::Label>().ok()),
+    );
+    labels
+}
+
+/// The text selected in `label`, `None` when nothing is.
+fn selected_text(label: &gtk4::Label) -> Option<String> {
+    let (start, end) = label.selection_bounds()?;
+    Some(
+        label
+            .text()
+            .chars()
+            .skip(start as usize)
+            .take((end - start) as usize)
+            .collect(),
+    )
+}
+
 /// The position of the pointer event `event` in `label`'s own coordinates
 /// (the event's are the surface's), `None` for an event with no position or
 /// a label not in a window.
 fn event_label_point(label: &gtk4::Label, event: &gdk::Event) -> Option<(f64, f64)> {
+    event_widget_point(label.upcast_ref(), event)
+}
+
+/// The position of the pointer event `event` in `widget`'s own coordinates
+/// (the event's are the surface's), `None` for an event with no position or
+/// a widget not in a window.
+fn event_widget_point(widget: &gtk4::Widget, event: &gdk::Event) -> Option<(f64, f64)> {
     let (x, y) = event.position()?;
-    let native = label.native()?;
+    let native = widget.native()?;
     let (offset_x, offset_y) = native.surface_transform();
     let point = native.compute_point(
-        label,
+        widget,
         &gtk4::graphene::Point::new((x - offset_x) as f32, (y - offset_y) as f32),
     )?;
     Some((f64::from(point.x()), f64::from(point.y())))
@@ -4899,6 +5452,13 @@ impl ScaledTexture {
         paintable.imp().height.set(height);
         paintable.show_spinner(widget);
         paintable
+    }
+
+    /// The texture holding the pixels, `None` while a spinner or a message
+    /// stands in for them.
+    fn pixels(&self) -> Option<gdk::Texture> {
+        use gtk4::subclass::prelude::ObjectSubclassIsExt;
+        self.imp().texture.borrow().clone()
     }
 
     /// The logical size, in pixels.
@@ -6600,6 +7160,328 @@ mod tests {
         window.window.close();
         table_fit_checks(app);
         picture_link_checks(app);
+        context_menu_checks(app);
+    }
+
+    /// The text on `session`'s clipboard, if any (a local clipboard hands its
+    /// content over at once).
+    fn clipboard_text(session: &Session) -> Option<String> {
+        let content = session.view.clipboard().content()?;
+        content
+            .value(String::static_type())
+            .ok()
+            .and_then(|value| value.get::<String>().ok())
+    }
+
+    /// The point in `session`'s scroller (what the right-click handler
+    /// works in) at `x, y` in `widget`'s own coordinates.
+    fn in_scroller(
+        session: &Session,
+        widget: &impl IsA<gtk4::Widget>,
+        x: f64,
+        y: f64,
+    ) -> (f64, f64) {
+        let point = widget
+            .compute_point(
+                &session.scrolled,
+                &gtk4::graphene::Point::new(x as f32, y as f32),
+            )
+            .expect("widgets in one window");
+        (f64::from(point.x()), f64::from(point.y()))
+    }
+
+    /// The right-click menu on a real window (part of [`gtk_helpers`]; real
+    /// button events cannot be made, so the pieces the handler is made of
+    /// are driven: the capture-phase controller, classifying the widget
+    /// under the pointer, the menu model and actions, and what each action
+    /// does). Select All in a cell or code block selects only that cell's
+    /// or block's content, and Copy, Copy Code, Copy Image and Copy Link
+    /// put the right thing on the clipboard.
+    fn context_menu_checks(app: &adw::Application) {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([0, 0, 200, 255]))
+            .save(dir.path().join("p.png"))
+            .expect("write picture");
+        let document = dir.path().join("doc.md");
+        let markdown = "Text with a [link](other.md) and ![inline](p.png) here.\n\n\
+                        | plain | mixed |\n|---|---|\n\
+                        | [lnk](other.md) text | $x$ and text |\n\
+                        | second | third |\n\n\
+                        ```rust\nfn main() {}\n```\n\n\
+                        ![pic](p.png)\n\n\
+                        [![linked](p.png)](other.md)\n\n\
+                        [jump](#head)\n\n# Head\n";
+        let mut blocks = md_viewer::render(markdown);
+        md_viewer::resolve_images(&mut blocks, &document);
+        let window = DocWindow::new(app);
+        let session = window.show_document(&document, blocks);
+        session.start(RasterSettings::default());
+        settle(&session);
+        let windows = app.windows().len();
+        let widgets = descendants(session.view.upcast_ref());
+        let by_class = |class: &str| -> Vec<gtk4::Widget> {
+            widgets
+                .iter()
+                .filter(|widget| widget.has_css_class(class))
+                .cloned()
+                .collect()
+        };
+        let menu_for = |widget: &gtk4::Widget, x: f64, y: f64| -> MenuTarget {
+            let (x, y) = in_scroller(&session, widget, x, y);
+            session
+                .menu_target(widget, x, y)
+                .expect("a target under the pointer")
+        };
+
+        // The handler is one capture-phase controller on the scroller, and
+        // a scrollbar (or anything outside the document) has no menu.
+        let handler = controller::<gtk4::EventControllerLegacy>(session.scrolled.upcast_ref());
+        assert_eq!(handler.propagation_phase(), gtk4::PropagationPhase::Capture);
+        let scrollbar = descendants(session.scrolled.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.is::<gtk4::Scrollbar>())
+            .expect("the scroller's scrollbar");
+        assert!(session.menu_target(&scrollbar, 1.0, 1.0).is_none());
+        assert!(!session.show_context_menu(-50.0, -50.0));
+
+        // Text: a link is found at its position and not elsewhere, and an
+        // inline picture likewise.
+        let buffer = session.view.buffer();
+        let text = searchable_text(&buffer);
+        let at = |needle: &str| -> (f64, f64) {
+            let byte = text.find(needle).expect("the text is on the page");
+            let offset = text[..byte].chars().count() as i32;
+            let iter = buffer.iter_at_offset(offset);
+            let area = session.view.iter_location(&iter);
+            let (x, y) = session.view.buffer_to_window_coords(
+                gtk4::TextWindowType::Widget,
+                area.x() + area.width() / 2,
+                area.y() + area.height() / 2,
+            );
+            in_scroller(&session, &session.view, f64::from(x), f64::from(y))
+        };
+        let view_widget: gtk4::Widget = session.view.clone().upcast();
+        let (x, y) = at("link");
+        let target = session.menu_target(&view_widget, x, y).expect("text");
+        assert_eq!(target.context.surface, menu::Surface::Text);
+        assert_eq!(
+            target.link,
+            Some(("other.md".to_string(), "link".to_string()))
+        );
+        assert!(!target.context.selection && target.context.image.is_none());
+        assert_eq!(
+            menu::items(&target.context),
+            [Item::Copy, Item::SelectAll, Item::OpenLink, Item::CopyLink]
+        );
+        let (x, y) = at("Text with");
+        let plain = session.menu_target(&view_widget, x, y).expect("text");
+        assert!(plain.link.is_none() && !plain.context.link);
+        let (x, y) = at("\u{fffc}");
+        let inline = session.menu_target(&view_widget, x, y).expect("text");
+        assert_eq!(inline.context.image, Some(true));
+        assert!(menu::items(&inline.context).contains(&Item::CopyImage));
+        let MenuKind::Text { texture } = &inline.kind else {
+            panic!("text target");
+        };
+        assert!(texture.is_some());
+
+        // The menu model and its actions: one of each per item, Copy
+        // disabled without a selection, and the popover is parented to the
+        // scroller and removed when it closes.
+        let shared = Rc::new(target);
+        let (model, actions) = session.context_menu(&shared);
+        assert_eq!(model.n_items() as usize, menu::items(&shared.context).len());
+        for item in menu::items(&shared.context) {
+            assert_eq!(actions.has_action(item.action()), true, "{item:?}");
+        }
+        assert!(!actions.is_action_enabled("copy"));
+        assert!(actions.is_action_enabled("select-all"));
+        let popover = session.popup_menu(
+            MenuTarget {
+                context: shared.context,
+                kind: MenuKind::Text { texture: None },
+                link: shared.link.clone(),
+            },
+            10.0,
+            10.0,
+        );
+        assert_eq!(
+            popover.parent().as_ref(),
+            Some(session.scrolled.upcast_ref())
+        );
+        popover.popdown();
+        let context = glib::MainContext::default();
+        while context.iteration(false) {}
+        assert!(popover.parent().is_none(), "removed when closed");
+
+        // Copy Link puts the destination as written on the clipboard;
+        // Copy Image the picture; Select All on text selects the buffer and
+        // Copy then copies it.
+        session.run_menu_item(Item::CopyLink, &shared);
+        assert_eq!(clipboard_text(&session).as_deref(), Some("other.md"));
+        session.run_menu_item(Item::CopyImage, &inline);
+        let content = session.view.clipboard().content().expect("an image");
+        assert!(content.value(gdk::Texture::static_type()).is_ok());
+        session.run_menu_item(Item::SelectAll, &shared);
+        assert!(buffer.has_selection());
+
+        // A plain cell: its single label, with its link. Select All selects
+        // that label's text, deselects the text view, and nothing in any
+        // other cell; Copy copies the selection.
+        let cells = by_class("md-cell");
+        assert_eq!(cells.len(), 6);
+        let label_of = |cell: &gtk4::Widget| labels_below(cell).into_iter().next().expect("label");
+        let plain_cell = &cells[2];
+        let plain_label = label_of(plain_cell);
+        assert_eq!(plain_label.text(), "lnk text");
+        let cell = menu_for(plain_cell, 5.0, 5.0);
+        assert_eq!(cell.context.surface, menu::Surface::Cell);
+        assert!(!cell.context.selection);
+        let (px, py) = (2.0, f64::from(plain_label.layout().pixel_size().1) / 2.0);
+        let over_link = {
+            let (x, y) = in_scroller(&session, &plain_label, px, py);
+            session
+                .menu_target(plain_label.upcast_ref(), x, y)
+                .expect("a cell")
+        };
+        assert_eq!(
+            over_link.link,
+            Some(("other.md".to_string(), "lnk".to_string()))
+        );
+        assert!(over_link.context.link);
+        session.run_menu_item(Item::SelectAll, &over_link);
+        assert_eq!(plain_label.selection_bounds(), Some((0, 8)));
+        assert!(!buffer.has_selection(), "the text view's selection is gone");
+        for other in cells.iter().filter(|other| *other != plain_cell) {
+            for label in labels_below(other) {
+                assert!(label.selection_bounds().is_none());
+            }
+        }
+        assert!(menu_for(plain_cell, 5.0, 5.0).context.selection);
+        session.run_menu_item(Item::Copy, &over_link);
+        assert_eq!(clipboard_text(&session).as_deref(), Some("lnk text"));
+
+        // A cell with a formula is several widgets: Select All marks the
+        // cell, deselects the plain cell, and Copy takes the cell's text.
+        let rich = cells[3].clone();
+        assert!(rich.has_css_class(RICH_CELL_CLASS));
+        let rich_target = menu_for(&rich, 2.0, 2.0);
+        assert!(!rich_target.context.selection);
+        session.run_menu_item(Item::SelectAll, &rich_target);
+        assert!(session.cell_marked(&rich));
+        assert!(rich.has_css_class(CELL_SELECTED_CLASS));
+        assert!(plain_label.selection_bounds().is_none());
+        assert!(menu_for(&rich, 2.0, 2.0).context.selection);
+        session.run_menu_item(Item::Copy, &rich_target);
+        assert_eq!(clipboard_text(&session).as_deref(), Some(" and text"));
+        // A press anywhere in the document ends it, and so does selecting
+        // another cell.
+        controller::<gtk4::GestureClick>(session.scrolled.upcast_ref())
+            .emit_by_name::<()>("pressed", &[&1i32, &1.0f64, &1.0f64]);
+        assert!(!session.cell_marked(&rich));
+        assert!(!rich.has_css_class(CELL_SELECTED_CLASS));
+        session.run_menu_item(Item::SelectAll, &rich_target);
+        session.run_menu_item(Item::SelectAll, &over_link);
+        assert!(!rich.has_css_class(CELL_SELECTED_CLASS));
+        assert_eq!(plain_label.selection_bounds(), Some((0, 8)));
+
+        // A code card: Select All selects only its code; Copy Code copies
+        // all of it exactly, with no selection needed.
+        let card = by_class("md-code").remove(0);
+        let code = menu_for(&card, 5.0, 5.0);
+        assert_eq!(code.context.surface, menu::Surface::Code);
+        assert_eq!(
+            menu::items(&code.context),
+            [Item::Copy, Item::SelectAll, Item::CopyCode]
+        );
+        session.run_menu_item(Item::SelectAll, &code);
+        let MenuKind::Code { label, .. } = &code.kind else {
+            panic!("code target");
+        };
+        assert_eq!(label.selection_bounds(), Some((0, 12)));
+        assert!(plain_label.selection_bounds().is_none());
+        session.run_menu_item(Item::Copy, &code);
+        assert_eq!(clipboard_text(&session).as_deref(), Some("fn main() {}"));
+        session.view.clipboard().set_text("other");
+        session.run_menu_item(Item::CopyCode, &code);
+        assert_eq!(clipboard_text(&session).as_deref(), Some("fn main() {}"));
+
+        // Pictures: Copy Image with the pixels, and Open Link only on the
+        // one that is a link's content.
+        let pictures = by_class("md-image");
+        assert_eq!(pictures.len(), 2);
+        let plain_picture = menu_for(&pictures[0], 2.0, 2.0);
+        assert_eq!(plain_picture.context.surface, menu::Surface::Picture);
+        assert_eq!(menu::items(&plain_picture.context), [Item::CopyImage]);
+        let linked_picture = menu_for(&pictures[1], 2.0, 2.0);
+        assert_eq!(
+            menu::items(&linked_picture.context),
+            [Item::CopyImage, Item::OpenLink, Item::CopyLink]
+        );
+        assert_eq!(
+            linked_picture.link,
+            Some(("other.md".to_string(), "linked".to_string()))
+        );
+        session.view.clipboard().set_text("other");
+        session.run_menu_item(Item::CopyImage, &plain_picture);
+        let content = session.view.clipboard().content().expect("an image");
+        assert!(content.value(gdk::Texture::static_type()).is_ok());
+        session.run_menu_item(Item::CopyLink, &linked_picture);
+        assert_eq!(clipboard_text(&session).as_deref(), Some("other.md"));
+        assert_eq!(app.windows().len(), windows, "nothing was opened");
+
+        // Items do nothing where they do not apply (a picture has no text,
+        // a cell no picture), and nothing panics.
+        session.view.clipboard().set_text("kept");
+        for item in [Item::Copy, Item::SelectAll] {
+            session.run_menu_item(item, &plain_picture);
+        }
+        for item in [Item::CopyImage, Item::OpenLink, Item::CopyLink] {
+            session.run_menu_item(item, &cell);
+            session.run_menu_item(item, &code);
+        }
+        assert_eq!(clipboard_text(&session).as_deref(), Some("kept"));
+
+        // Items run through the popover's action group, as a click on the
+        // menu does: Open Link on a same-document anchor opens nothing.
+        let (x, y) = at("jump");
+        let anchor = Rc::new(session.menu_target(&view_widget, x, y).expect("text"));
+        assert_eq!(
+            anchor.link.as_ref().map(|link| link.0.as_str()),
+            Some("#head")
+        );
+        let (_, actions) = session.context_menu(&anchor);
+        actions.activate_action("open-link", None);
+        actions.activate_action("copy-link", None);
+        assert_eq!(clipboard_text(&session).as_deref(), Some("#head"));
+        actions.activate_action("select-all", None);
+        assert!(buffer.has_selection());
+        let selected = session.menu_target(&view_widget, x, y).expect("text");
+        assert!(selected.context.selection);
+        session.view.clipboard().set_text("kept");
+        session.run_menu_item(Item::Copy, &selected);
+        let formats = session.view.clipboard().formats();
+        assert!(formats.contains_type(String::static_type()), "{formats:?}");
+        assert_ne!(clipboard_text(&session).as_deref(), Some("kept"));
+        // Selecting a label afterwards drops the text view's selection.
+        session.run_menu_item(Item::SelectAll, &code);
+        assert!(!buffer.has_selection());
+        assert_eq!(app.windows().len(), windows, "nothing was opened");
+
+        // The whole path from a position to a popover: over the document it
+        // shows a menu (and says so, for the handler to stop the event);
+        // the popover is removed once it closes.
+        let (x, y) = in_scroller(&session, &session.view, 30.0, 15.0);
+        assert!(session.show_context_menu(x, y));
+        while context.iteration(false) {}
+        let popover = descendants(session.scrolled.upcast_ref())
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk4::PopoverMenu>().ok());
+        if let Some(popover) = popover {
+            popover.popdown();
+        }
+        while context.iteration(false) {}
+        window.window.close();
     }
 
     /// Tables follow the view width (part of [`gtk_helpers`]): a table with
