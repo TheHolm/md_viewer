@@ -80,6 +80,11 @@ rules, and:
   network, and `mailto:` links that ask the mail client to attach a file.
   Other link types (`javascript:`, `data:`, `ftp:`, ...) are never opened.
   Hovering a link says what clicking it does.
+* **Right-click menu**: Copy and Select All on text, table cells and code
+  blocks (Select All in a cell or code block selects only that cell's or
+  block's content), Copy Code on code blocks, Copy Image on pictures and
+  diagrams, and Open Link / Copy Link over a link. The menu key and touch
+  long press still show GTK's own menu.
 * **Local images**: `![alt](path)` is loaded from disk and shown - alone on
   a line scaled to the window width, inline with the text at about the line
   height, or inside a table cell. Relative paths resolve against the

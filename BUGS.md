@@ -22,9 +22,9 @@ Background on the rendering crates is in `NOTES.md`.
   is its own widget.
 - Table cells containing math or images do not wrap (they are a row of labels
   and pictures, not one wrapping label).
-- A right click on a table cell (a selectable `GtkLabel`) pops up GTK's own
-  context menu (Copy, Select All), which is not wanted; it should be
-  suppressed or replaced by the viewer's own behaviour.
+- The menu key, Shift+F10 and a touch long press still open GTK's own
+  context menu on the text and on selectable labels (table cells, code
+  cards); only the mouse's right button gets the viewer's menu.
 - A graphic still missing after one second (`progressive::STALL_MS`) goes
   on the page as a spinner of a guessed size (one or two text lines
   square), so the page below it moves when the graphic arrives; until then
@@ -209,6 +209,11 @@ Background on the rendering crates is in `NOTES.md`.
   session and check that every heading is registered at its own buffer
   offset and that a clicked fragment is resolved and found, but not the
   scrolling itself.
+- The right-click menu's event path (the capture-phase controller, `pick`
+  and the popover on screen) needs real button events, which the tests
+  cannot synthesise; they check the classification of widgets, the menu
+  model, the actions and what they put on the clipboard, and the click
+  itself is checked by hand with `xdotool click 3` on Xvfb.
 - The zoom ceiling is tested end to end in the GUI unit tests (a picture
   lowering it zooms the window out, the indicator shows "(max)", zooming in
   is refused), but the indicator's click and keyboard/wheel zooming against
