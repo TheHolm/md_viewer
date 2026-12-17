@@ -18,6 +18,11 @@ Background on the rendering crates is in `NOTES.md`.
 - Table cells containing math or images are not one label filling the cell,
   so a drag that starts in their padding or empty space selects nothing
   (text cells select from anywhere).
+- Select All in a table cell that holds formulas or images draws the whole
+  cell tinted rather than selecting text (GTK can select only one label at
+  a time, and such a cell is several), the tint goes at the next click in
+  the document, and Copy takes only the cell's text: a drawn formula or
+  picture contributes nothing to it.
 - A text selection cannot run from one table cell into the next: each cell
   is its own widget.
 - Table cells containing math or images do not wrap (they are a row of labels

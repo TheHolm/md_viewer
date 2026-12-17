@@ -16,8 +16,10 @@ section for the GitHub Release body.
   - **Text**: Copy and Select All; over a link also Open Link and Copy
     Link; over an inline image also Copy Image.
   - **Table cells**: Copy and Select All, plus the link items over a link.
-    Select All selects only the content of that cell (all of it, also in a
-    cell holding formulas or images), never the rest of the table or page.
+    Select All selects only the content of that cell, never the rest of
+    the table or page. (In a cell holding formulas or images the whole cell
+    is tinted instead, and Copy takes its text; a drawn formula contributes
+    nothing to the copy.)
   - **Code blocks**: Copy and Select All (the card's code only) and Copy
     Code, which copies the whole code exactly as written, like the card's
     copy button.
@@ -30,25 +32,28 @@ section for the GitHub Release body.
 
 ### Details
 
-- `md_viewer::menu` (new, pure): `Surface`, `Context`, `Item`, `sections`
-  (which items a menu has, in groups) and `enabled` (Copy needs a
+- `md_viewer::menu` (new, pure): `Surface`, `Context`, `Item`, `items`
+  (which items a menu has, in order) and `enabled` (Copy needs a
   selection, Copy Image needs finished pixels).
 - A capture-phase `EventControllerLegacy` on the document's scroller
   (`Session::install_context_menu`) takes the secondary button press and
   release before any child sees them (returning `Stop`), which is what
   keeps the labels' and text view's own popups from opening. The widget
-  under the pointer (`pick`) is classified by walking up its parents:
-  `md-image`/`md-diagram` card, `md-code` card, `md-cell` cell, else the
-  text view. Anything else (the scrollbars) is left alone.
-- The menu is a `GtkPopoverMenu` built from a `gio::Menu`, with the
-  actions in a per-popover `ctx` action group, parented to the clicked
-  widget and unparented when closed.
-- Copy and Select All work on the cell, not on a single label: a cell
-  that holds formulas or images is a row of labels (`.md-cell-rich`), so
-  Select All selects every label of the cell and clears the selection of
-  every other label in the document; Copy joins the selected parts.
-- `Session` keeps each clickable label's links (`label_links`) so the menu
-  can find the link under the pointer in a cell.
+  under the pointer (`pick`) is classified by walking up its parents
+  (`Session::menu_target`): `md-image`/`md-diagram` card, `md-code` card,
+  `md-cell` cell, else the text view. Anything else (the scrollbars) is
+  left alone.
+- The menu is a `GtkPopoverMenu` built from a flat `gio::Menu` (sections
+  were cut short by GTK 4.18), with the actions in a per-popover `ctx`
+  action group, parented to the scroller and unparented when closed.
+- Select All in a plain cell or a code block selects its label, which also
+  deselects everything else (GTK keeps one selected label, through the
+  primary selection) and the text view's selection. A cell that holds
+  formulas or images is a row of labels (`.md-cell-rich`) that GTK cannot
+  select together, so Select All marks the cell (`md-cell-selected`, drawn
+  tinted) until the next press in the document, and Copy takes all its text.
+- `Session` keeps the links of each clickable label and linked picture
+  (`widget_links`) so the menu can find the link under the pointer.
 - `ScaledTexture::pixels` gives the `gdk::Texture` Copy Image puts on the
   clipboard (none while the picture is a spinner or a message).
 
