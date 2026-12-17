@@ -637,7 +637,8 @@ run there; runtime verification on a real FreeBSD system is a manual step.
   `None`). Almost all of `main.rs`'s remainder
   is interactive GUI wiring that needs input events or a live window - the
   file chooser and error dialogs, primary-button clicks, hover tooltips,
-  monitor changes, and handing links to other applications - so it is
+  monitor changes, the right-click controller's event closure and
+  `event_widget_point`, and handing links to other applications - so it is
   checked by hand (or with `xdotool` on Xvfb, see below); the rest are
   defensive arms, such as a `ScaledTexture` with neither texture, message
   nor spinner, which no constructor or setter leaves it in. Controller

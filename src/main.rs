@@ -7209,7 +7209,8 @@ mod tests {
                         | second | third |\n\n\
                         ```rust\nfn main() {}\n```\n\n\
                         ![pic](p.png)\n\n\
-                        [![linked](p.png)](other.md)\n";
+                        [![linked](p.png)](other.md)\n\n\
+                        [jump](#head)\n\n# Head\n";
         let mut blocks = md_viewer::render(markdown);
         md_viewer::resolve_images(&mut blocks, &document);
         let window = DocWindow::new(app);
@@ -7428,6 +7429,58 @@ mod tests {
         session.run_menu_item(Item::CopyLink, &linked_picture);
         assert_eq!(clipboard_text(&session).as_deref(), Some("other.md"));
         assert_eq!(app.windows().len(), windows, "nothing was opened");
+
+        // Items do nothing where they do not apply (a picture has no text,
+        // a cell no picture), and nothing panics.
+        session.view.clipboard().set_text("kept");
+        for item in [Item::Copy, Item::SelectAll] {
+            session.run_menu_item(item, &plain_picture);
+        }
+        for item in [Item::CopyImage, Item::OpenLink, Item::CopyLink] {
+            session.run_menu_item(item, &cell);
+            session.run_menu_item(item, &code);
+        }
+        assert_eq!(clipboard_text(&session).as_deref(), Some("kept"));
+
+        // Items run through the popover's action group, as a click on the
+        // menu does: Open Link on a same-document anchor opens nothing.
+        let (x, y) = at("jump");
+        let anchor = Rc::new(session.menu_target(&view_widget, x, y).expect("text"));
+        assert_eq!(
+            anchor.link.as_ref().map(|link| link.0.as_str()),
+            Some("#head")
+        );
+        let (_, actions) = session.context_menu(&anchor);
+        actions.activate_action("open-link", None);
+        actions.activate_action("copy-link", None);
+        assert_eq!(clipboard_text(&session).as_deref(), Some("#head"));
+        actions.activate_action("select-all", None);
+        assert!(buffer.has_selection());
+        let selected = session.menu_target(&view_widget, x, y).expect("text");
+        assert!(selected.context.selection);
+        session.view.clipboard().set_text("kept");
+        session.run_menu_item(Item::Copy, &selected);
+        let formats = session.view.clipboard().formats();
+        assert!(formats.contains_type(String::static_type()), "{formats:?}");
+        assert_ne!(clipboard_text(&session).as_deref(), Some("kept"));
+        // Selecting a label afterwards drops the text view's selection.
+        session.run_menu_item(Item::SelectAll, &code);
+        assert!(!buffer.has_selection());
+        assert_eq!(app.windows().len(), windows, "nothing was opened");
+
+        // The whole path from a position to a popover: over the document it
+        // shows a menu (and says so, for the handler to stop the event);
+        // the popover is removed once it closes.
+        let (x, y) = in_scroller(&session, &session.view, 30.0, 15.0);
+        assert!(session.show_context_menu(x, y));
+        while context.iteration(false) {}
+        let popover = descendants(session.scrolled.upcast_ref())
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk4::PopoverMenu>().ok());
+        if let Some(popover) = popover {
+            popover.popdown();
+        }
+        while context.iteration(false) {}
         window.window.close();
     }
 
