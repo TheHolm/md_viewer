@@ -64,13 +64,28 @@ asks to commit" rule below, which exists partly for this reason.
   in the library
 - The viewer never modifies the documents it opens
 - Commits include a detailed description of what changed and why
+- When merging a branch to master that will not be tagged as a release,
+  summarise all changes in the code since the branch started (or the last
+  merge to master) and use that summary as the merge description
+- When merging a branch to master that will be tagged as a release, the
+  merge commit description contains only user-affecting changes (new
+  features, bug fixes, changed behavior), with no low-level implementation
+  detail. Add a new entry to `RELEASE_NOTES.md` (which holds the full
+  history of releases) with that same user-facing summary plus all the
+  low-level detail that would otherwise have gone in the merge commit
+  description
 - Only changes that leave the built binaries untouched (documentation and
   tests) may be committed directly to `master`; anything that affects the
   code or the built program is done on a branch, never on `master`
 - Change the version only as described in `notes/versioning.md`
   (`VERSION` first, then the copy in `Cargo.toml`)
 - Add a `## vX.Y.Z` entry to `RELEASE_NOTES.md` for each release (the release
-  pipeline fails a tag with no matching entry rather than publish an empty one)
+  pipeline fails a tag with no matching entry rather than publish an empty one).
+  An entry is a `## vX.Y.Z — <summary>` heading, a `### User-facing changes`
+  subsection, then a `### Details` subsection; only the part above
+  `### Details` is published as the release body
+- Tag each release with an annotated tag (`git tag -a vX.Y.Z`) whose message
+  is `vX.Y.Z — <summary>`, the same text as the `RELEASE_NOTES.md` heading
 - When starting work on each new branch, ask the user whether to bump the
   version number (and if so, to what value) before writing any code
 - Version numbers follow `X.Y.Z`: `X` (major) is bumped only when the user

@@ -12,4 +12,6 @@ Where the app version lives and how to change it.
 - To change the version: edit `VERSION`, set `Cargo.toml`'s `version` to the
   same value, run `cargo build` so `Cargo.lock` picks it up, and add the
   matching `## vX.Y.Z` entry to `RELEASE_NOTES.md`. Release tags are
-  `v<VERSION>`; the pipeline refuses any other tag.
+  `v<VERSION>`; the pipeline refuses any other tag. How the release entry,
+  the merge commit description and the tag message are written is in the
+  Conventions of `AGENTS.md`.
