@@ -261,3 +261,22 @@ Planned features. Known bugs are listed in `BUGS.md`.
   the window over a pipe, so a bug in a parser or decoder cannot reach the
   user's files. Killing that process would also give rendering a real time
   limit.
+* A weekly dependency security check: a scheduled Woodpecker workflow
+  (`.woodpecker/advisories.yaml`, triggers `cron: advisories` and `manual`)
+  that runs the pinned `cargo deny check advisories` on `master` and opens
+  a GitHub issue on `TheHolm/md_viewer` when a new advisory or yanked crate
+  affects `Cargo.lock`, so it is found before the next tag fails. The plan:
+  - The issue body is built from cargo-deny's JSON report by a script that
+    keeps only the advisory ID, title, crate, version and fix; never raw
+    log lines, paths, pipeline links or `CI_*` values, which contain the
+    private Gitea hostname.
+  - One open issue with a `cargo-deny` label: comment when the findings
+    change, close it when a run passes.
+  - Its own fine-grained GitHub token (Issues read/write on this repo
+    only) as a Woodpecker secret limited to cron and manual events, not
+    the release `github_token`.
+  - Tests in `tests/ci_scripts.rs` for the triggers, the pinned and locked
+    install, the token used and the sanitised issue text.
+  - By hand: create the token and secret, and a Woodpecker cron job named
+    exactly `advisories` on `master` (a mismatched name never runs and
+    shows no error).
