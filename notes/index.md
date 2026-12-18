@@ -37,8 +37,8 @@ belongs to, and create a new file when none does.
   `graphics`, `progressive`, `settings`, `zoom`, `layout`, `search`, `menu`,
   `hidden`, `links`) and what each does
 - [layout-repo.md](layout-repo.md) - what each test file covers, the demo
-  and fixture files, `data/`, `fuzz/`, CI, scripts and the documentation
-  files
+  and fixture files, `data/`, `fuzz/`, the CI workflows, scripts and the
+  documentation files
 
 ## Features and gotchas by topic
 
@@ -65,7 +65,8 @@ belongs to, and create a new file when none does.
   physical-size factor, light/dark switching
 - [ci-and-packaging.md](ci-and-packaging.md) - FreeBSD package checksums,
   cargo auditable with cargo deb, cross-build flags, `cargo deny` failing
-  a tag on advisories published after the merge
+  a tag on advisories published after the merge, the weekly advisories
+  check on GitHub Actions and its issue
 - [testing-and-tooling.md](testing-and-tooling.md) - headless GUI runs
   (Xvfb, xdotool, screenshots), GUI tests and settings, fuzzing, checking
   graphics visually

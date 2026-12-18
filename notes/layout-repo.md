@@ -1,13 +1,17 @@
 # Layout: tests, demo files, packaging and docs
 
-What each integration test file covers, and what the other files in the repository are for (`showcase.md`, `data/`, `fuzz/`, CI workflow, scripts, the documentation files).
+What each integration test file covers, and what the other files in the repository are for (`showcase.md`, `data/`, `fuzz/`, CI workflows, scripts, the documentation files).
 
 - `tests/` - integration tests split by topic:
-  - `ci_scripts.rs` - the release pipeline: the FreeBSD package checksum
+  - `ci_scripts.rs` - the CI pipelines: the FreeBSD package checksum
     check of `scripts/fetch-freebsd-gtk.py` (through `python3`, skipped
     without it), that `release.yaml` keeps its supply-chain checks, and
     that its FreeBSD link flags are target-scoped (no step-wide
-    `RUSTFLAGS`)
+    `RUSTFLAGS`); the weekly check's workflow (triggers, permissions, image
+    and cargo-deny version shared with `release.yaml`, no actions, only
+    `GITHUB_TOKEN`) and `scripts/advisory-issue.py` (report
+    reading, escaping, refusing untrusted reports, the issue decisions, and
+    an end-to-end run against a stand-in `gh`)
   - `render.rs` - the renderer: one group of tests per block type
     (paragraphs, headings, lists, block quotes, code blocks, rules, tables,
     math, Mermaid) and per inline style (emphasis, strong, strikethrough,
@@ -69,6 +73,10 @@ What each integration test file covers, and what the other files in the reposito
     so the image path (resolve, decode, render) is exercised end to end
   - `fixtures/fallbacks.md` - formulas and diagrams that fail to render and
     math in aligned table cells, for the GUI's fallback paths
+  - `fixtures/cargo-deny-advisories.json` - a trimmed real
+    `cargo deny --format json check advisories` report (cargo-deny 0.22.2:
+    two vulnerabilities, one with and one without a fix, a yanked crate, a
+    log line and the summary) for the issue script's tests
   - `hidden.rs` - the `md_viewer::hidden` helpers and that code and inline
     code keep (copy) or write out (display) their hidden characters
   - `document_io.rs` - reading a document from disk, including failure paths,
@@ -113,12 +121,19 @@ What each integration test file covers, and what the other files in the reposito
   `github_token` secret in Woodpecker). Every package step is required and
   checks that its package contains the binary, the `.desktop` file and the
   icon.
+- `.github/workflows/advisories.yml` - the weekly dependency security check,
+  run by GitHub Actions on the GitHub mirror only (see
+  `ci-and-packaging.md`): `cargo deny check advisories` on `master` weekly,
+  by hand and on pushes changing `Cargo.lock` or `deny.toml`, with the
+  result kept in one GitHub issue labelled `cargo-deny`
 - `scripts/` - CI helpers: `check-version.sh` (checks `VERSION` is `X.Y.Z`,
   that `Cargo.toml` matches it and, given a tag, that the tag is
   `v<VERSION>`), `build-freebsd-pkg.py` (writes a `.pkg` from a staged
   install tree; its version defaults to `VERSION`), `fetch-freebsd-gtk.py` (downloads the GTK4/libadwaita
-  FreeBSD cross sysroot from `pkg.freebsd.org`) and `extract-release-notes.sh`
-  (renders one release's section as a GitHub Release body)
+  FreeBSD cross sysroot from `pkg.freebsd.org`), `extract-release-notes.sh`
+  (renders one release's section as a GitHub Release body) and
+  `advisory-issue.py` (turns a cargo-deny JSON report into the weekly
+  check's GitHub issue through `gh`)
 - `AGENTS.md` - rules for coding agents working on this repository
 - `notes/` - persistent facts and knowledge about the project, one file per
   topic; `notes/index.md` lists them
