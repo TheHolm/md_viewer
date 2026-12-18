@@ -6,6 +6,37 @@ changes** summary (what also appears in the GitHub Release body) and a
 added at the top. `scripts/extract-release-notes.sh` prints just one release's
 section for the GitHub Release body.
 
+## v0.11.1 — Dependency security updates
+
+### User-facing changes
+
+- Updated third-party libraries to fix three security advisories in the
+  JSON parser used by the formula and diagram renderers (RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650, RUSTSEC-2026-0659) and to replace library versions
+  that were withdrawn upstream. The viewer behaves exactly as in v0.11.0;
+  this release also publishes the v0.11.0 features, whose packages were
+  never built.
+
+### Details
+
+- The v0.11.0 tag pipeline stopped at `cargo deny check` (step `test`), so
+  no v0.11.0 packages were published: advisories and yanks published after
+  the v0.11.0 merge hit crates in `Cargo.lock`. Nothing in `Cargo.toml`'s
+  dependencies changed; only the lock was updated, with a targeted
+  `cargo update -p` of the flagged crates:
+  - `serde_json` 1.0.154 -> 1.0.157 (RUSTSEC-2026-0649: RawValue from a Map
+    skipped JSON validation; RUSTSEC-2026-0650: stack overflow via nested
+    RawValue bypassing the depth limit; RUSTSEC-2026-0659: non-UTF-8 error
+    message for `bool` map keys). It comes in through mathra and merman
+    (dugong, merman-core, merman-render, htmlize).
+  - `serde`, `serde_core`, `serde_derive` 1.0.229 -> 1.0.230 (yanked; the
+    three pin each other exactly, so they move together).
+  - `pin-project-lite` 0.2.17 -> 0.2.19 (yanked; via glib/gio's
+    futures-util).
+- The `sha2 v0.11.2` yanked warning in the CI log came from cargo-deny's own
+  lock during `cargo install cargo-deny --locked`, not from ours (we lock
+  `sha2` 0.11.1), and does not fail the pipeline.
+
 ## v0.11.0 — Right-click menu
 
 ### User-facing changes
