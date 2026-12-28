@@ -6,6 +6,22 @@ changes** summary (what also appears in the GitHub Release body) and a
 added at the top. `scripts/extract-release-notes.sh` prints just one release's
 section for the GitHub Release body.
 
+## v0.11.2 — Dependency security update
+
+### User-facing changes
+
+- Updated a third-party library to replace a version that was withdrawn
+  upstream. The viewer behaves exactly as in v0.11.1.
+
+### Details
+
+- The weekly `advisories` GitHub Actions check (`.github/workflows/advisories.yml`)
+  caught `field-offset` 0.3.6, pulled in transitively through `gtk4`,
+  being yanked from crates.io (along with 0.3.2 through 0.3.7; the
+  maintainer published 0.3.8 the same day). Fixed with a targeted
+  `cargo update -p field-offset` (0.3.6 -> 0.3.8); nothing in `Cargo.toml`'s
+  dependencies changed.
+
 ## v0.11.1 — Dependency security updates
 
 ### User-facing changes
